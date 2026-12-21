@@ -1,0 +1,5 @@
+BoostICL
+Copyright 2026 Doron Cohen and Ofir Lindenbaum
+
+The pretrained head (boosticl/weights/head_v2_kumo_kd.pt) was trained on targets produced by
+Kumo-Tabular-Small (nvidia/Kumo-Tabular, OpenMDW License Agreement v1.1). No Kumo weights or code are included.

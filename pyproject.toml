@@ -1,0 +1,34 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "boosticl"
+version = "0.4.0"
+description = "BoostICL: GPU-boosted oblivious trees with a small pretrained in-context head"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Doron Cohen" }, { name = "Ofir Lindenbaum" }]
+classifiers = ["Programming Language :: Python :: 3", "Topic :: Scientific/Engineering :: Artificial Intelligence"]
+dependencies = ["numpy", "pandas", "torch>=2.4"]
+
+[project.urls]
+Homepage = "https://github.com/Ofirlin/BoostICL"
+
+[tool.hatch.build.targets.wheel]
+# the estimator and the library modules it is built on (s5_prior.py, the pretraining generator, stays out)
+include = [
+  "boosticl/__init__.py",
+  "boosticl/estimator.py",
+  "boosticl/encoding.py",
+  "boosticl/s5_model.py",
+  "boosticl/s7_backbone.py",
+  "boosticl/s7_ta.py",
+  "boosticl/s23_state.py",
+  "boosticl/weights/head_v2_kumo_kd.pt",
+]
+
+[tool.hatch.build.targets.sdist]
+include = ["boosticl", "README.md", "pyproject.toml", "tests", "LICENSE", "NOTICE"]

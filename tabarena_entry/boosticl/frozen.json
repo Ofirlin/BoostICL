@@ -4,8 +4,8 @@
   "versions": [
    {
     "environment": {
-     "autogluon.core": "1.6.5.dev0",
-     "autogluon.tabular": "1.6.5.dev0",
+     "autogluon.core": "1.6.4b20261215",
+     "autogluon.tabular": "1.6.4b20261215",
      "numpy": "2.5.5"
     },
     "fingerprint": "027a2cc87b090268",
@@ -155,7 +155,7 @@
       "weights": []
      }
     },
-    "frozen_on": "2026-12-21",
+    "frozen_on": "2026-12-22",
     "note": "First version.",
     "version": "1"
    }

@@ -26,7 +26,7 @@ edit(S / "src/tabarena/models/__init__.py", [
 edit(S / "pyproject.toml", [
     ('lightpfn_2 = ["lightpfn==2.0.1"]\n',
      'lightpfn_2 = ["lightpfn==2.0.1"]\n# BoostICL: GPU-boosted oblivious trees plus a 401k-parameter pretrained head (weights ship in the package).\n'
-     '# Keep in sync with `pip_extra` in models/boosticl/info.py.\nboosticl = ["boosticl @ git+https://github.com/Ofirlin/BoostICL@v0.4.0"]\n'),
+     '# Keep in sync with `pip_extra` in models/boosticl/info.py.\nboosticl = ["boosticl @ git+https://github.com/Ofirlin/BoostICL@v0.4.1"]\n'),
 ])
 edit(S / "src/tabarena/website/website_format.py", [
     ('        Constants.foundational: [\n            "CAUSILO",\n', '        Constants.foundational: [\n            "BOOSTICL",\n            "CAUSILO",\n'),

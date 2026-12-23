@@ -4,8 +4,9 @@ A fast tabular classifier: GPU-boosted oblivious trees plus a small frozen netwo
 from the training rows that share a query's leaves. Binary and multiclass classification.
 
 **Preprint:** [BoostICL: In-Context Correction of Gradient-Boosted Trees](paper/BoostICL_preprint.pdf) (Doron Cohen and
-Ofir Lindenbaum, Bar-Ilan University, 2026). Version 0.4.0 of this package is the code behind the preprint's results
-(MVS split sampling, joint-leaf correction on wherever the head is off, the TabArena entry with its `time_limit` check).
+Ofir Lindenbaum, Bar-Ilan University, 2026). Version 0.4.0 of this package is the code behind the preprint's results.
+Version 0.4.1 runs one configuration at every table size (head always on, binary rounds stopped on validation
+rows, plain softmax for multiclass); see [Changes in 0.4.1](#changes-in-041).
 
 ```bibtex
 @misc{cohen2026boosticl,
@@ -20,9 +21,9 @@ Ofir Lindenbaum, Bar-Ilan University, 2026). Version 0.4.0 of this package is th
 ## How it works
 
 - **Trees.** Oblivious trees of depth 6, K=4 trees per round, learning rate 0.2, 32 quantile bins plus a missing-value
-  bin, frequency and target-statistic encoding of categoricals. Rounds: 48 for a binary target up to 100,000 training
-  rows, 768 above (early stopping picks the round); 64 per class for multiclass (one-vs-rest, batched on the GPU,
-  softmax temperature picked on validation rows). A boosting round is recorded once as a CUDA graph and replayed.
+  bin, frequency and target-statistic encoding of categoricals. Rounds: up to 768 for a binary target, stopped on the
+  log loss of validation rows (or of a 10% holdout), and 64 per class for multiclass (one-vs-rest, batched on the
+  GPU), at every table size. Multiclass probabilities are the plain softmax of the one-vs-rest logits. A boosting round is recorded once as a CUDA graph and replayed.
 - **Split sampling (MVS).** Up to 16,384 training rows, every row is used to pick splits. Above that,
   a binary single-bag fit draws 16,384 split rows every round with inclusion probability proportional to
   `sqrt(r^2 + h^2)`, where r is the current residual and h the Hessian. Probabilities are clipped to
@@ -30,10 +31,8 @@ Ofir Lindenbaum, Bar-Ilan University, 2026). Version 0.4.0 of this package is th
   values always use all rows, unweighted. `mvs=False` restores the 0.3.0 behaviour (a fresh cyclic 16,384-row slice
   each round). Multiclass fits use at most 16,384 split rows, without MVS.
 - **Correction head.** A 400,915-parameter network reads the query's leaves and up to 64 training rows that share
-  them, then adds a gated correction to the trees' logit. It is frozen: nothing is trained at fit time. **Above
-  40,000 training rows the head is switched off (`head_max_rows`) and the training-free joint-leaf correction takes
-  its place (binary targets; see `joint_leaf`).** Gains above that size come from the trees (e.g. MVS) and that
-  correction, not from the head.
+  them, then adds a gated correction to the trees' logit. It is frozen: nothing is trained at fit time. The head
+  runs at every table size (0.4.0 switched it off above 40,000 training rows).
 - **Prediction.** A fit stores the trees, the encoders and the head's training-side state. A row's prediction does
   not depend on the other rows scored with it, and repeated `predict_proba` calls are cheap.
 
@@ -83,7 +82,7 @@ This repository contains the inference package, the shipped weights and the seco
 ## Install and use
 
 ```bash
-pip install "boosticl @ git+https://github.com/Ofirlin/BoostICL@v0.4.0"
+pip install "boosticl @ git+https://github.com/Ofirlin/BoostICL@v0.4.1"
 ```
 
 or, from a clone, `pip install -e .`
@@ -102,31 +101,55 @@ A CUDA GPU is the intended device; `device="cpu"` works and is much slower. Main
 | parameter | default | meaning |
 |---|---|---|
 | `mvs` | `True` | gradient-weighted split rows above 16,384 rows (binary, one bag) |
-| `rounds_binary` | `"auto"` | 48 rounds up to 100,000 rows, 768 above; or an int |
-| `head_max_rows` | `40000` | head off above this many training rows |
+| `rounds_binary` | `768` | most boosting rounds for a binary target (`"auto"` = 0.4.0: 48, or 768 above 100,000 rows) |
+| `early_stopping` | `"val"` | binary: stop on the log loss of `X_val`, `y_val` passed to `fit`, or of a stratified 10% of the training rows when none are passed; `"loo"`: leave-one-out log loss; `False`: every round |
+| `head_max_rows` | `None` | head off above this many training rows (`None` = always on; 0.4.0 used 40,000) |
+| `temperature` | `1.0` | multiclass: a number = softmax of the one-vs-rest logits at that temperature; `None` = normalised one-vs-rest sigmoids; `"auto"` = 0.4.0 (fitted on validation rows) |
 | `n_bags` | `1` | tree bags averaged (MVS applies to one bag only) |
-| `joint_leaf` | `"auto"` | training-free leaf-pair Newton correction (binary), on wherever the head is off (above `head_max_rows`), so a binary fit always has a correction stage; +0.003–0.004 AUC on 15 large fresh OpenML tables, about 0 on TabArena and BeyondArena; `False` = 0.3.0 behaviour |
+| `joint_leaf` | `False` | training-free leaf-pair Newton correction (binary); `"auto"` = 0.4.0 (on wherever the head is off) |
+
+Pass validation rows when you have them (`fit(X, y, X_val=..., y_val=...)`): the binary rounds stop on them and all
+training rows are fitted. `rounds_` reports the rounds used; to refit on all rows, pass
+`rounds_binary=round(m.rounds_), early_stopping=False`.
+
+## Changes in 0.4.1
+
+0.4.1 drops 0.4.0's size rules, so one configuration runs at every table size.
+
+| | 0.4.0 | 0.4.1 |
+|---|---|---|
+| head | off above 40,000 training rows | on at every size |
+| binary rounds | 48, or 768 above 100,000 rows | up to 768 |
+| early stopping | leave-one-out log loss | log loss of the validation rows (binary) |
+| joint-leaf correction | on where the head is off | off |
+| multiclass probabilities | softmax with a temperature fitted on validation rows | softmax (temperature 1, nothing fitted) |
+| `fit(time_limit=...)` | not read | checked against an estimate before fitting |
+
+Effect on TabArena classification tables (folds 0 to 2, through the TabArena entry; these tables were seen during
+development, so treat the numbers as a regression check, not a held-out result):
+
+- Binary, 30 tables: early stopping on the validation rows with up to 768 rounds lowers the mean error by 0.0014
+  against 48 rounds without early stopping (better on 19 tables) and lowers the total fit time (176 s against 194 s).
+- Multiclass, 8 tables: plain softmax. TabArena 0.2 fits one post-hoc temperature on out-of-fold predictions, which
+  replaces the temperature 0.4.0 fitted on validation rows.
+- Classification board (73 methods, improvability): 48th, against 51st for 0.4.0.
+
+The 0.4.0 behaviour is still available through the parameters above (`rounds_binary="auto"`, `head_max_rows=40000`,
+`early_stopping="loo"`, `joint_leaf="auto"`, `temperature="auto"`).
 
 ## TabArena entry
 
 `tabarena_entry/boosticl/` is the TabArena model folder (`tabarena.models.boosticl`); `tabarena_entry/register_local.py <checkout>`
 applies the registry edits to a local TabArena checkout.
 
-`time_limit` is handled before the fit. The round count is fixed up front, so the entry compares the time left with an
-estimate of the fit time. The estimate is a fixed cost plus a per-round cost that grows with rows × features (and with
-classes for one-vs-rest), plus the head's cost on CPU. GPU constants come from RTX 6000 Ada learning curves, CPU
-constants from an 8-thread run (within about 2× on CPU). The fit has no loop it could stop, so the estimate is held to
-the time left divided by a safety factor: 1.5 on the GPU, 2 on the CPU. Then:
-
-- If the estimate fits, nothing changes.
-- If not, a binary fit above 100,000 rows runs with fewer rounds, never fewer than 48.
-- Otherwise the entry raises `TimeLimitExceeded`, so AutoGluon skips the model. Multiclass rounds are never cut.
-
-At TabArena's 3,600 s budget nothing is cut. Test (in a TabArena checkout with the folder copied in):
+The entry calls `BoostICLClassifier().fit(X, y, X_val=..., y_val=..., time_limit=...)` with the package defaults;
+there is no other configuration. A binary fit stops its rounds on TabArena's validation rows, and the refit on all rows
+reuses that round count. `fit(time_limit=...)` compares the budget with an estimate of the fit time at the full 768
+rounds (a fixed cost, a per-round cost that grows with rows × features and with classes, and the head's cost per
+training row) times a margin of 2, and raises `boosticl.FitTimeExceeded` before fitting when it does not fit; the entry
+turns that into AutoGluon's `TimeLimitExceeded`, so the model is skipped. Nothing is cut or changed to fit a budget.
+Tests: `tests/test_one_model.py` here, and in a TabArena checkout with the folder copied in,
 `pytest packages/tabarena/src/tabarena/models/boosticl/tests`.
-
-A multiclass fit with no validation rows and no inherited temperature picks the temperature on a random 20% holdout,
-so the entry sets `needs_validation = True` and TabArena never runs it without validation rows.
 
 ## Layout
 
@@ -140,7 +163,7 @@ so the entry sets `needs_validation = True` and TabArena never runs it without v
 | `boosticl/weights/head_v2_kumo_kd.pt` | the shipped head (Kumo-Tabular-Small distilled) |
 | `tabarena_entry/` | TabArena model folder and registration helper |
 | `docs/pretrain_pool.json` | manifest of the real-data pretraining pool |
-| `tests/` | NaN-transduction and entry `time_limit` tests (`python tests/<file>.py`) |
+| `tests/` | NaN-transduction and one-configuration tests |
 | `paper/` | the preprint (PDF) |
 
 ## Environment

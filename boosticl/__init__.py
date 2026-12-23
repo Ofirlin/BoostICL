@@ -4,12 +4,12 @@
 estimator is built on; they also run as flat scripts.
 """
 
-__version__ = "0.4.0"
-__all__ = ["BoostICLClassifier", "__version__", "load_network"]
+__version__ = "0.4.1"
+__all__ = ["BoostICLClassifier", "FitTimeExceeded", "__version__", "load_network"]
 
 
 def __getattr__(name):  # torch is imported on first use, not with the package
-    if name in ("BoostICLClassifier", "load_network"):
+    if name in ("BoostICLClassifier", "FitTimeExceeded", "load_network"):
         from . import estimator
 
         return getattr(estimator, name)

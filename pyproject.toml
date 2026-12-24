@@ -27,7 +27,9 @@ include = [
   "boosticl/s7_backbone.py",
   "boosticl/s7_ta.py",
   "boosticl/s23_state.py",
+  "boosticl/temperature.py",
   "boosticl/weights/head_v2_kumo_kd.pt",
+  "boosticl/weights/temperature_net.pt",
 ]
 
 [tool.hatch.build.targets.sdist]

@@ -149,7 +149,10 @@ class BoostICLClassifier:
     temperature : how the one-vs-rest logits become class probabilities (multiclass only). A number: softmax of the
         logits at that temperature (default 1.0: plain softmax, nothing is fitted). None: each class's sigmoid,
         normalised to sum to one (as scikit-learn's OneVsRestClassifier). "auto": softmax at a temperature picked on the validation
-        rows given to ``fit``, or on an internal stratified 20% holdout (the 0.4.0 default).
+        rows given to ``fit``, or on an internal stratified 20% holdout (the 0.4.0 default). "pretrained": softmax at
+        a temperature that a small pretrained network predicts from the fitted trees' training rows (needs the head;
+        no validation rows, no second fit). It changes the probabilities, never the predicted class. The temperature
+        used is reported as ``temperature_``.
     checkpoint : path of the head's weights (default: the weights shipped with the package).
     device : "cuda", "cpu", ... (default: cuda when available).
     n_jobs : CPU threads during fit and predict (default: leave torch's setting).
@@ -246,6 +249,8 @@ class BoostICLClassifier:
                 X, y, yi = X[~hold].reset_index(drop=True), y[~hold], yi[~hold]
                 n, self.holdout_rows_ = len(yi), int(hold.sum())
         use_head = self._uses_head(n)
+        if C > 2 and self.temperature == "pretrained" and not use_head:
+            raise ValueError('temperature="pretrained" needs the head (it was trained on fits with the head on)')
         val_es = (self.early_stopping == "val" and C == 2 and X_val is not None and y_val is not None
                   and len(X_val) > 0)
 
@@ -257,7 +262,7 @@ class BoostICLClassifier:
             warnings.warn("joint_leaf is implemented for binary targets only; ignored for this multiclass target")
         if C > 2 and self.temperature == "auto" and X_val is None:
             self.temperature_ = self._holdout_temperature(X, y, yi, seed)
-        elif C > 2 and self.temperature is not None and self.temperature != "auto":
+        elif C > 2 and self.temperature is not None and self.temperature not in ("auto", "pretrained"):
             self.temperature_ = float(self.temperature)
         else:
             self.temperature_ = None if C > 2 and self.temperature is None else 1.0
@@ -296,6 +301,9 @@ class BoostICLClassifier:
                                                 self._models(), cells=OVR_CELLS, seed0=seed)
         trees = self.state_.trees if C == 2 else [t for row in self.state_.trees for t in row]
         self.rounds_ = float(np.mean([t.tb for t in trees]))
+        if C > 2 and self.temperature == "pretrained":
+            from .temperature import predicted_temperature
+            self.temperature_ = predicted_temperature(self.state_, yi, X.shape[1])
         if C > 2 and self.temperature == "auto" and X_val is not None:
             yv = np.searchsorted(self.classes_, np.asarray(y_val)).astype(np.int64)
             self.temperature_ = _best_temperature(self.decision_function(X_val), yv)

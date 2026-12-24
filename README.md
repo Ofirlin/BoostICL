@@ -104,13 +104,30 @@ A CUDA GPU is the intended device; `device="cpu"` works and is much slower. Main
 | `rounds_binary` | `768` | most boosting rounds for a binary target (`"auto"` = 0.4.0: 48, or 768 above 100,000 rows) |
 | `early_stopping` | `"val"` | binary: stop on the log loss of `X_val`, `y_val` passed to `fit`, or of a stratified 10% of the training rows when none are passed; `"loo"`: leave-one-out log loss; `False`: every round |
 | `head_max_rows` | `None` | head off above this many training rows (`None` = always on; 0.4.0 used 40,000) |
-| `temperature` | `1.0` | multiclass: a number = softmax of the one-vs-rest logits at that temperature; `None` = normalised one-vs-rest sigmoids; `"auto"` = 0.4.0 (fitted on validation rows) |
+| `temperature` | `1.0` | multiclass: a number = softmax of the one-vs-rest logits at that temperature; `None` = normalised one-vs-rest sigmoids; `"auto"` = 0.4.0 (fitted on validation rows); `"pretrained"` = predicted per table, see below |
 | `n_bags` | `1` | tree bags averaged (MVS applies to one bag only) |
 | `joint_leaf` | `False` | training-free leaf-pair Newton correction (binary); `"auto"` = 0.4.0 (on wherever the head is off) |
 
 Pass validation rows when you have them (`fit(X, y, X_val=..., y_val=...)`): the binary rounds stop on them and all
 training rows are fitted. `rounds_` reports the rounds used; to refit on all rows, pass
 `rounds_binary=round(m.rounds_), early_stopping=False`.
+
+### Optional: better calibrated multiclass probabilities
+
+The default multiclass probabilities tend to be overconfident. `BoostICLClassifier(temperature="pretrained")` sets one
+softmax temperature per table with a small pretrained network that reads statistics of the training rows. It needs no
+validation rows and no second fit. It is off by default, needs the head, has no effect on binary targets, and never
+changes the predicted class. It was added after the `v0.4.1` tag, so install from `main` to use it.
+
+Log loss on the 8 multiclass TabArena tables (folds 0 to 2, mean over tables; the network was trained on 37 other real
+tables, all listed in `docs/pretrain_pool.json`, and 8,021 synthetic ones):
+
+| probabilities | log loss | after a temperature fitted post hoc |
+|---|---|---|
+| `temperature=1.0` (default) | 0.338 | 0.270 |
+| `temperature="pretrained"` | 0.273 | 0.269 |
+
+If your pipeline already calibrates the probabilities, as TabArena 0.2 does, expect no gain.
 
 ## Changes in 0.4.1
 

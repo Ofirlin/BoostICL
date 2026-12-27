@@ -33,6 +33,7 @@ def test_agreement_rank(device, n, q):
     expected = scores.argsort(dim=1, descending=True, stable=True)[:, torch.arange(64, device=device) % n]
     assert ids.shape == (q, 64) and ids.device == support.device
     assert torch.equal(ids, expected)
+    assert torch.equal(ids[-1:], cache.ctx(None, leaves[-1:]))
     assert torch.equal(ids.flip(0), cache.ctx(None, leaves.flip(0)))
     assert ids[0].unique().numel() == min(n, 64)
 
@@ -55,8 +56,11 @@ def test_public_retrieval(device, classes):
     p = exact.predict_proba(q)
     assert p.shape == (len(q), classes)
     np.testing.assert_allclose(p.sum(1), 1, atol=1e-6)
-    np.testing.assert_allclose(p[:1], exact.predict_proba(q[:1]), atol=1e-5)
-    np.testing.assert_allclose(p[::-1], exact.predict_proba(q[::-1].copy()), atol=1e-5)
+    # As in test_pretrained_temperature, the GPU head can round differently by batch shape.
+    # The selector itself must match exactly, including singleton queries (tested above).
+    batch_atol = 2e-3 if device == "cuda" else 1e-5
+    np.testing.assert_allclose(p[:1], exact.predict_proba(q[:1]), rtol=0, atol=batch_atol)
+    np.testing.assert_allclose(p[::-1], exact.predict_proba(q[::-1].copy()), rtol=0, atol=batch_atol)
     np.testing.assert_allclose(p, pickle.loads(pickle.dumps(exact)).predict_proba(q), atol=1e-5)
     if device == "cuda":
         exact.to("cpu")

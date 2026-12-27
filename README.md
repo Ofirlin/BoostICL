@@ -104,6 +104,7 @@ A CUDA GPU is the intended device; `device="cpu"` works and is much slower. Main
 | `rounds_binary` | `768` | most boosting rounds for a binary target (`"auto"` = 0.4.0: 48, or 768 above 100,000 rows) |
 | `early_stopping` | `"val"` | binary: stop on the log loss of `X_val`, `y_val` passed to `fit`, or of a stratified 10% of the training rows when none are passed; `"loo"`: leave-one-out log loss; `False`: every round |
 | `head_max_rows` | `None` | head off above this many training rows (`None` = always on; 0.4.0 used 40,000) |
+| `retrieval` | `"native"` | head contexts from sampled leaf buckets or `"exact_agreement"` (see below) |
 | `temperature` | `1.0` | multiclass: a number = softmax of the one-vs-rest logits at that temperature; `None` = normalised one-vs-rest sigmoids; `"auto"` = 0.4.0 (fitted on validation rows); `"pretrained"` = predicted per table, see below |
 | `n_bags` | `1` | tree bags averaged (MVS applies to one bag only) |
 | `joint_leaf` | `False` | training-free leaf-pair Newton correction (binary); `"auto"` = 0.4.0 (on wherever the head is off) |
@@ -111,6 +112,19 @@ A CUDA GPU is the intended device; `device="cpu"` works and is much slower. Main
 Pass validation rows when you have them (`fit(X, y, X_val=..., y_val=...)`): the binary rounds stop on them and all
 training rows are fitted. `rounds_` reports the rounds used; to refit on all rows, pass
 `rounds_binary=round(m.rounds_), early_stopping=False`.
+
+### Optional: exact leaf agreement
+
+Set `BoostICLClassifier(retrieval="exact_agreement")` before fitting to change which examples the frozen head sees.
+Each distinct retained tree contributes one vote when the query and a training row land in the same leaf.
+Within each bag and one-vs-rest class, take the 64 rows with the most votes, breaking ties by smaller fitted
+row index. Zero-vote rows remain eligible. With fewer than 64 training rows, cycle through the ranked list
+to fill 64 slots. The default `"native"` keeps the original 8 × 8 sampler, which can repeat rows.
+
+This leaves tree fitting and calibration unchanged. The option does nothing when the head is off, including
+above an explicit `head_max_rows` limit. Exact search scans all fitted rows in blocks. Its additional one-hot
+cache uses 64 values per distinct retained tree per row per bag and class (2 bytes each on CUDA, 4 on CPU).
+Large tables can require substantially more memory and prediction time.
 
 ### Optional: better calibrated multiclass probabilities
 

@@ -84,6 +84,55 @@ class Trees:
 # --------------------------------------------------------------------------------------------- head
 class HeadCache:
     """Train-side part of HyperBoost.forward (arm D: global + local, part=boost, ctx_hash) for one bag/seed."""
+    agreement_cols = None
+
+    def to(self, dev):
+        for name, value in vars(self).items():
+            if torch.is_tensor(value):
+                if name == "agreement_support":
+                    dtype = torch.float16 if torch.device(dev).type == "cuda" else torch.float32
+                    value = value.to(device=dev, dtype=dtype)
+                else:
+                    value = value.to(dev)
+                setattr(self, name, value)
+        return self
+
+    def index_agreement(self, slots):
+        # Early stopping can fill multiple slots with the same tree. Count it once.
+        seen, cols = set(), []
+        for j, tree in enumerate(slots.tolist()):
+            if tree >= 0 and tree not in seen:
+                seen.add(tree)
+                cols.append(j)
+        self.agreement_cols = torch.tensor(cols, device=self.Ltr.device, dtype=torch.long)
+        self.agreement_offsets = NLEAF * torch.arange(len(cols), device=self.Ltr.device)
+        self.agreement_support = self._encode_agreement(self.Ltr)
+
+    def _encode_agreement(self, leaves):
+        # Separate one-hot block per tree. Dot products count identical categorical leaf IDs.
+        indices = leaves[:, self.agreement_cols].long() + self.agreement_offsets
+        dtype = torch.float16 if leaves.is_cuda else torch.float32
+        out = torch.zeros((len(leaves), NLEAF * len(self.agreement_cols)), device=leaves.device, dtype=dtype)
+        return out.scatter_(1, indices, 1)
+
+    def _agreement_ctx(self, leaves):
+        n, t = self.n, len(self.agreement_cols)
+        # Each distance owns n keys. Unique keys also settle ties at the block boundary.
+        dtype = torch.int32 if (t + 1) * n <= 2**31 else torch.int64
+        ids = torch.arange(n, device=leaves.device, dtype=dtype)
+        query = self._encode_agreement(leaves)
+        best = None
+        for start in range(0, n, 16384):
+            stop = start + 16384
+            matches = query @ self.agreement_support[start:stop].T
+            keys = (t - matches.to(dtype)).mul_(n).add_(ids[start:stop])
+            if best is not None:
+                keys = torch.cat((best, keys), dim=1)
+            best = keys.topk(min(n, 64), dim=1, largest=False, sorted=True).values
+        ranked = best.remainder(n).long()
+        if n < 64:
+            ranked = ranked[:, torch.arange(64, device=leaves.device) % n]
+        return ranked
 
     def __init__(self, m, zt, bt, y, oof, Ltr, seed, chunk=8192):
         assert getattr(m, "ctx_hash", False) and m.use == ("global", "local") and m.part == "boost"
@@ -111,6 +160,8 @@ class HeadCache:
         self.s0 = int(torch.randint(0, 2 ** 30, (1,), generator=gen))
 
     def ctx(self, m, Lq):
+        if self.agreement_cols is not None:
+            return torch.cat([self._agreement_ctx(q) for q in Lq.split(512)])
         R = len(self.tsel)
         kq = Lq[:, self.tsel] + torch.arange(R, device=Lq.device) * 64
         c, s = self.counts[kq], self.starts[kq]
@@ -233,9 +284,7 @@ class State:
         for jl in getattr(self, "joints", []):
             jl.to(dev)
         for hc in self.heads:
-            for k, v in list(vars(hc).items()):
-                if torch.is_tensor(v):
-                    setattr(hc, k, v.to(dev))
+            hc.to(dev)
         return self
 
 
@@ -348,9 +397,7 @@ class StateOvr:
                 tr.to(dev)
         for row in self.heads:
             for hc in row:
-                for k, v in list(vars(hc).items()):
-                    if torch.is_tensor(v):
-                        setattr(hc, k, v.to(dev))
+                hc.to(dev)
         return self
 
 

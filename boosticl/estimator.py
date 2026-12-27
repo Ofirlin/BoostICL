@@ -123,6 +123,8 @@ class BoostICLClassifier:
     ----------
     n_bags : number of tree bags averaged (1 = fastest; 4 = a little more accurate).
     head : use the pretrained head on top of the trees.
+    retrieval : "native" (default) samples leaf buckets. "exact_agreement" ranks every support row by shared
+        leaves across distinct retained trees. Only used when the head is active.
     head_max_rows : skip the head above this many training rows (default None: never skipped). 0.4.0 used 40,000.
     rounds_binary : most boosting rounds of a binary target (multiclass uses the backbone's 64). Default 768, with
         early stopping. "auto" is the 0.4.0 rule: 48 up to 100,000 training rows, 768 above (``mid_rounds`` between
@@ -162,13 +164,15 @@ class BoostICLClassifier:
     in parallel threads of one process.
     """
 
+    retrieval = "native"  # Also the default for estimators pickled before retrieval was configurable.
+
     _PARAMS = ("n_bags", "head", "head_max_rows", "rounds_binary", "early_stopping", "temperature", "checkpoint",
                "device", "n_jobs", "random_state", "cycle_rows", "joint_leaf", "all_features_upto", "mid_rounds",
-               "mvs")
+               "mvs", "retrieval")
 
     def __init__(self, n_bags=1, head=True, head_max_rows=None, rounds_binary=768, early_stopping="val",
                  temperature=1.0, checkpoint=None, device=None, n_jobs=None, random_state=0, cycle_rows=True,
-                 joint_leaf=False, all_features_upto=0, mid_rounds=48, mvs=True):
+                 joint_leaf=False, all_features_upto=0, mid_rounds=48, mvs=True, retrieval="native"):
         self.n_bags = n_bags
         self.head = head
         self.head_max_rows = head_max_rows
@@ -184,6 +188,7 @@ class BoostICLClassifier:
         self.all_features_upto = all_features_upto
         self.mid_rounds = mid_rounds
         self.mvs = mvs
+        self.retrieval = retrieval
 
     def get_params(self, deep=True):
         return {k: getattr(self, k) for k in self._PARAMS}
@@ -223,6 +228,8 @@ class BoostICLClassifier:
         ``X_val``, ``y_val``: validation rows, used only by early_stopping="val" and temperature="auto".
         ``time_limit``: seconds; raises FitTimeExceeded before fitting when the estimated time, times a safety margin
         (2 on the GPU and the CPU), is larger."""
+        if self.retrieval not in ("native", "exact_agreement"):
+            raise ValueError("retrieval must be native or exact_agreement")
         X = _frame(X)
         y = np.asarray(y)
         self.classes_ = np.unique(y) if classes is None else np.asarray(classes)
@@ -300,6 +307,10 @@ class BoostICLClassifier:
                 self.state_ = S23.fit_state_ovr(self.x_train_, self.encoder_.iscat_, yi, C, cfg, cat,
                                                 self._models(), cells=OVR_CELLS, seed0=seed)
         trees = self.state_.trees if C == 2 else [t for row in self.state_.trees for t in row]
+        if self.retrieval == "exact_agreement" and self.state_.heads:
+            heads = self.state_.heads if C == 2 else [h for row in self.state_.heads for h in row]
+            for head, tree in zip(heads, trees, strict=True):
+                head.index_agreement(tree.slot)
         self.rounds_ = float(np.mean([t.tb for t in trees]))
         if C > 2 and self.temperature == "pretrained":
             from .temperature import predicted_temperature

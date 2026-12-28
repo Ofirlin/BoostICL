@@ -4,7 +4,7 @@
 estimator is built on; they also run as flat scripts.
 """
 
-__version__ = "0.4.1"
+__version__ = "0.4.1+consolidated"
 __all__ = ["BoostICLClassifier", "FitTimeExceeded", "__version__", "load_network"]
 
 

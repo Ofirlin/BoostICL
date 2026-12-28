@@ -107,6 +107,7 @@ A CUDA GPU is the intended device; `device="cpu"` works and is much slower. Main
 | `temperature` | `1.0` | multiclass: a number = softmax of the one-vs-rest logits at that temperature; `None` = normalised one-vs-rest sigmoids; `"auto"` = 0.4.0 (fitted on validation rows); `"pretrained"` = predicted per table, see below |
 | `n_bags` | `1` | tree bags averaged (MVS applies to one bag only) |
 | `joint_leaf` | `False` | training-free leaf-pair Newton correction (binary); `"auto"` = 0.4.0 (on wherever the head is off) |
+| `mode` | `"default"` | `"consolidated"` = slower, more accurate binary model, see below |
 
 Pass validation rows when you have them (`fit(X, y, X_val=..., y_val=...)`): the binary rounds stop on them and all
 training rows are fitted. `rounds_` reports the rounds used; to refit on all rows, pass
@@ -128,6 +129,25 @@ tables, all listed in `docs/pretrain_pool.json`, and 8,021 synthetic ones):
 | `temperature="pretrained"` | 0.273 | 0.269 |
 
 If your pipeline already calibrates the probabilities, as TabArena 0.2 does, expect no gain.
+
+### Optional: a slower, more accurate binary model
+
+`BoostICLClassifier(mode="consolidated")` fits three tree families on a binary target: the default oblivious trees,
+asymmetric depth-6 trees, and trees on k-means/oblique features. It averages two in-context heads over them (the
+default head and a second pretrained head, `DualBoostICL`), adds a training-free k-means x leaf correction, and blends
+in a third pretrained head (`UnifiedLeafICLv2`, weight 0.4, used up to 40,000 training rows). It needs a CUDA GPU, one
+bag and the head; multiclass targets use the default path. It is on this branch only, not in a release.
+
+| | AUC vs default | tables better / worse |
+|---|---|---|
+| TabArena binary, 30 tables, folds 0 to 2 | +0.0022 [+0.0012, +0.0032] | 24 / 6 |
+| 11 other public tables, 1k to 100k rows, 3 seeds | +0.0026 [+0.0016, +0.0038] | 11 / 0 |
+
+Brackets are 95% bootstrap intervals over tables. The blend weight was chosen on a separate development pool of 18
+tables. The gain is largest on small tables (TabArena: +0.0034 under 5,000 rows, +0.0008 above 40,000).
+
+It costs about 3.2x the default's fit + predict time (median of 10 tables from 1,000 to 100,000 rows on an RTX 6000
+Ada, range 1.7x to 4.3x; 0.3 to 1.1 s per table versus 0.07 to 0.64 s).
 
 ## Changes in 0.4.1
 
@@ -178,6 +198,8 @@ Tests: `tests/test_one_model.py` here, and in a TabArena checkout with the folde
 | `boosticl/s5_model.py` | the head |
 | `boosticl/s5_prior.py` | the second synthetic task generator used in pretraining (not in the wheel) |
 | `boosticl/weights/head_v2_kumo_kd.pt` | the shipped head (Kumo-Tabular-Small distilled) |
+| `boosticl/consolidated.py`, `s70_engines.py`, `s70_dual_icl.py`, `unified_leaf_icl_v2.py` | `mode="consolidated"` (extra tree families and heads) |
+| `boosticl/weights/dual_icl_v1.pt`, `unified_leaf_icl_v2_stage2.pt` | its two extra pretrained heads |
 | `tabarena_entry/` | TabArena model folder and registration helper |
 | `docs/pretrain_pool.json` | manifest of the real-data pretraining pool |
 | `tests/` | NaN-transduction and one-configuration tests |

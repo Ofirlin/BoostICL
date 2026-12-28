@@ -34,6 +34,7 @@ GPU_HEAD_ROW_S = 2e-6  # head state on the GPU, per training row and class (TabA
 CPU_ROUND_S, CPU_CELL_S = 0.03, 1e-8  # binary: max(round, cell * n * d)
 CPU_OVR_ROUND_S, CPU_OVR_CELL_S = 0.02, 1e-7  # multiclass, per class-round: round + cell * n * d
 CPU_HEAD_ROW_S = 5e-5  # head state on the CPU, per training row and class
+CONSOLIDATED_TIME = 3.5  # mode="consolidated": fit + predict time relative to the default (x1.7-x4.3 on an RTX 6000 Ada, median x3.2)
 SAFETY_GPU, SAFETY_CPU = 2.0, 2.0  # measured/estimate was 0.15-1.5 (GPU, 30 TabArena tables) and ~2x (CPU); a fit cannot stop midway
 
 
@@ -153,6 +154,12 @@ class BoostICLClassifier:
         a temperature that a small pretrained network predicts from the fitted trees' training rows (needs the head;
         no validation rows, no second fit). It changes the probabilities, never the predicted class. The temperature
         used is reported as ``temperature_``.
+    mode : "default" (0.4.1) or "consolidated" (opt-in, binary targets only, CUDA only, one bag): three tree
+        families (oblivious, asymmetric, k-means/oblique) with the 0.4.1 head and the S70 DualBoostICL head averaged,
+        a k-means x leaf correction, and the S74 UnifiedLeafICLv2 head on the first tree family blended in at weight
+        0.4 (up to 40,000 fit rows). TabArena binary (30 tables, folds 0-2): AUC +0.0022 over the default, 24 of 30
+        tables better; gain mostly at <= 5k rows. About 3.2x the fit + predict time (median, RTX 6000 Ada).
+        Multiclass targets use the default path.
     checkpoint : path of the head's weights (default: the weights shipped with the package).
     device : "cuda", "cpu", ... (default: cuda when available).
     n_jobs : CPU threads during fit and predict (default: leave torch's setting).
@@ -164,11 +171,11 @@ class BoostICLClassifier:
 
     _PARAMS = ("n_bags", "head", "head_max_rows", "rounds_binary", "early_stopping", "temperature", "checkpoint",
                "device", "n_jobs", "random_state", "cycle_rows", "joint_leaf", "all_features_upto", "mid_rounds",
-               "mvs")
+               "mvs", "mode")
 
     def __init__(self, n_bags=1, head=True, head_max_rows=None, rounds_binary=768, early_stopping="val",
                  temperature=1.0, checkpoint=None, device=None, n_jobs=None, random_state=0, cycle_rows=True,
-                 joint_leaf=False, all_features_upto=0, mid_rounds=48, mvs=True):
+                 joint_leaf=False, all_features_upto=0, mid_rounds=48, mvs=True, mode="default"):
         self.n_bags = n_bags
         self.head = head
         self.head_max_rows = head_max_rows
@@ -184,6 +191,7 @@ class BoostICLClassifier:
         self.all_features_upto = all_features_upto
         self.mid_rounds = mid_rounds
         self.mvs = mvs
+        self.mode = mode
 
     def get_params(self, deep=True):
         return {k: getattr(self, k) for k in self._PARAMS}
@@ -216,6 +224,8 @@ class BoostICLClassifier:
             per_round = max(CPU_ROUND_S, CPU_CELL_S * n * d)
             head = CPU_HEAD_ROW_S * n
         one = rounds * per_round + (head if self._uses_head(n) else 0.0)
+        if self.mode == "consolidated" and n_classes == 2:
+            one *= CONSOLIDATED_TIME
         return FIT_FIXED_S + one * (1.8 if holdout else 1.0)  # the holdout fit runs on 80% of the rows
 
     def fit(self, X, y, X_val=None, y_val=None, classes=None, time_limit=None):
@@ -233,6 +243,12 @@ class BoostICLClassifier:
         if not np.array_equal(self.classes_[np.clip(yi, 0, C - 1)], y):
             raise ValueError("y holds a label that is not in classes")
         self.device_ = str(self.device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        if self.mode not in ("default", "consolidated"):
+            raise ValueError(f"mode must be 'default' or 'consolidated', not {self.mode!r}")
+        consolidated = self.mode == "consolidated" and C == 2
+        if consolidated and (not self.device_.startswith("cuda") or int(self.n_bags) != 1 or not self.head):
+            raise ValueError('mode="consolidated" needs a CUDA device, n_bags=1 and head=True')
+        self.consolidated_ = None
         n = len(yi)
         if time_limit is not None:
             need = self.estimate_fit_seconds(n, X.shape[1], C, self.device_)
@@ -269,6 +285,8 @@ class BoostICLClassifier:
 
         self.encoder_ = TableEncoder(seed=seed)
         self.x_train_ = self.encoder_.fit_transform(X)
+        if consolidated:
+            return self._fit_consolidated(X_val, y_val, yi, n, val_es, seed)
         self.network_ = load_network(checkpoint=self.checkpoint, device=self.device_) if use_head else None
         from . import s7_ta as T
         from . import s23_state as S23
@@ -309,6 +327,25 @@ class BoostICLClassifier:
             self.temperature_ = _best_temperature(self.decision_function(X_val), yv)
         return self
 
+    def _fit_consolidated(self, X_val, y_val, yi, n, val_es, seed):
+        """Opt-in binary path: three tree families + three heads (see ``mode``)."""
+        from .consolidated import FastBoostICLS70, load_dual, load_s74
+
+        xv = self.encoder_.transform(_frame(X_val)) if val_es else None
+        yv = (np.searchsorted(self.classes_, np.asarray(y_val)) == 1).astype(np.float32) if val_es else None
+        self.network_ = None
+        self.state_ = None
+        self.joint_leaf_ = False
+        self.temperature_ = 1.0
+        model = FastBoostICLS70(head_mode="hybrid", dual_net=load_dual(self.device_), use_streams=False,
+                                device=self.device_, s74_net=load_s74(self.device_), s74_weight=0.4, s74_max_n=40000,
+                                seed=seed)
+        model.fit_encoded(self.x_train_, self.encoder_.iscat_, yi, xv_np=xv, yv_np=yv,
+                          rounds_t1=self.planned_rounds(n, 2))
+        self.consolidated_ = model
+        self.rounds_ = float(model.rounds_)
+        return self
+
     def planned_rounds(self, n_rows: int, n_classes: int = 2) -> int:
         """Boosting rounds a fit on ``n_rows`` rows runs at most (for more than two classes: per one-vs-rest class)."""
         if n_classes > 2 or not self.rounds_binary:
@@ -341,6 +378,9 @@ class BoostICLClassifier:
         """Logit of the second class [Q] (two classes) or one-vs-rest logits [Q, C]."""
         from . import s23_state as S23
 
+        if getattr(self, "consolidated_", None) is not None:
+            return np.asarray(self.consolidated_.predict_encoded(self.x_train_, self.encoder_.transform(_frame(X))),
+                              dtype=np.float64)
         x_all = np.concatenate([self.x_train_, self.encoder_.transform(_frame(X))])
         with _scope(self.device_, self.n_jobs):
             if self.state_.xtr.device.type != torch.device(self.device_).type:
@@ -366,6 +406,10 @@ class BoostICLClassifier:
 
     def to(self, device: str):
         """Move the fitted model to ``device`` (the shared network is looked up for it, never moved)."""
+        if getattr(self, "consolidated_", None) is not None:
+            if str(torch.device(device)) != str(torch.device(self.device_)):
+                raise NotImplementedError('a mode="consolidated" fit stays on the GPU it was fitted on')
+            return self
         self.device_ = str(device)
         self.state_.to(self.device_)
         if self.network_ is not None:

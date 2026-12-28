@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "boosticl"
-version = "0.4.1"
+version = "0.4.1+consolidated"
 description = "BoostICL: GPU-boosted oblivious trees with a small pretrained in-context head"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -28,8 +28,14 @@ include = [
   "boosticl/s7_ta.py",
   "boosticl/s23_state.py",
   "boosticl/temperature.py",
+  "boosticl/consolidated.py",
+  "boosticl/s70_engines.py",
+  "boosticl/s70_dual_icl.py",
+  "boosticl/unified_leaf_icl_v2.py",
   "boosticl/weights/head_v2_kumo_kd.pt",
   "boosticl/weights/temperature_net.pt",
+  "boosticl/weights/dual_icl_v1.pt",
+  "boosticl/weights/unified_leaf_icl_v2_stage2.pt",
 ]
 
 [tool.hatch.build.targets.sdist]

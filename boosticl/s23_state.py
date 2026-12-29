@@ -22,10 +22,12 @@ import torch
 if __package__:  # installed package (boosticl.s23_state)
     from . import s7_backbone as S7
     from . import s7_ta as T
+    from .leaf_correction import LeafCorrection
     from .s5_model import _hash_unif
 else:  # flat research scripts
     import s7_backbone as S7
     import s7_ta as T
+    from leaf_correction import LeafCorrection
     from s5_model import _hash_unif
 
 DEPTH, NLEAF = S7.DEPTH, S7.NLEAF
@@ -121,10 +123,12 @@ class HeadCache:
         idx = torch.where(c[..., None] > 0, idx, rnd)
         return idx.view(Lq.shape[0], R * m.per_tree)
 
-    def __call__(self, m, zq, fq, Lq):
+    def __call__(self, m, zq, fq, Lq, corr=None):
         """zq [Q,Ch] normal scores of the head columns, fq [Q] backbone logit, Lq [Q,keep_trees] long -> logit [Q]."""
         Q = zq.shape[0]
         ctx = self.ctx(m, Lq)  # [Q,Kc] train rows
+        if corr is not None:
+            ctx = corr.context(ctx, zq)
         hq = m.row_embed(zq, fq, self.e, self.c, self.g)
         delta = torch.zeros(Q, device=zq.device)
         out_g = m.ghead(hq).squeeze(-1)
@@ -223,6 +227,8 @@ class State:
     trees: list
     heads: list  # HeadCache per bag ([] = trees only)
     joints: list = dataclasses.field(default_factory=list)  # JointLeaf per bag ([] = off)
+    corrs: list = dataclasses.field(default_factory=list)  # LeafCorrection per bag ([] = off)
+    oofs: list = dataclasses.field(default_factory=list)  # out-of-fold logits of the train rows per bag (fit only)
 
     def to(self, dev):
         """Move every tensor (for pickling to CPU and back)."""
@@ -230,7 +236,7 @@ class State:
         self.ok, self.xtr, self.cs = mv(self.ok), mv(self.xtr), mv(self.cs)
         for tr in self.trees:
             tr.to(dev)
-        for jl in getattr(self, "joints", []):
+        for jl in getattr(self, "joints", []) + getattr(self, "corrs", []):
             jl.to(dev)
         for hc in self.heads:
             for k, v in list(vars(hc).items()):
@@ -240,11 +246,11 @@ class State:
 
 
 @torch.no_grad()
-def fit_state(x_tr, iscat, ytr, cfg, cat, models, yval=None, seed0=0, joint=False):
+def fit_state(x_tr, iscat, ytr, cfg, cat, models, yval=None, seed0=0, joint=False, corr=False):
     """x_tr [n,C] float (encode_frame / order_cols output of the train frame), ytr [n] 0/1.
     S28 yval [nv] 0/1: x_tr then holds n train rows followed by nv validation rows; with cfg.es the trees stop on the
     validation rows' loss (never in split search or leaf values). The state keeps the train rows only.
-    joint: also build the opt-in joint-leaf correction (JointLeaf) of every bag."""
+    joint: also build the opt-in joint-leaf correction (JointLeaf) of every bag. corr: likewise LeafCorrection."""
     assert float(getattr(cfg, "screen", 0.0)) <= 0 and float(getattr(cfg, "bagrows", 0.0)) <= 0
     assert int(getattr(cfg, "hsel", 0)) == 0
     n = len(ytr)
@@ -298,28 +304,41 @@ def fit_state(x_tr, iscat, ytr, cfg, cat, models, yval=None, seed0=0, joint=Fals
             heads.append(HeadCache(m, z[:, cs], bins[:, cs], y.float(), bbs[b]["oof"], bbs[b]["leaves"][:n].long(),
                                     seed=seed0 + b))
     joints = [JointLeaf(bbs[b]["leaves"][:n], bbs[b]["oof"][:n], y, trees[b].slot) for b in range(K)] if joint else []
-    return State(iscat, ytr, n, cfg, cat, ok, x[:n], cs, trees, heads, joints)
+    corrs = [LeafCorrection(z, cs, bbs[b]["leaves"][:n], bbs[b]["oof"][:n], y) for b in range(K)] if corr else []
+    return State(iscat, ytr, n, cfg, cat, ok, x[:n], cs, trees, heads, joints, corrs, [bb["oof"][:n] for bb in bbs])
 
 
 @torch.no_grad()
-def predict_state(st, x_all, models, qch=T.QCH):
-    """x_all [n+Q,C]: the train rows (same as at fit) followed by the queries -> query logits [Q] (head, else trees)."""
+def predict_state(st, x_all, models, qch=T.QCH, keep=False):
+    """x_all [n+Q,C]: the train rows (same as at fit) followed by the queries -> query logits [Q] (head, else trees).
+    keep: also return what the 0.4.2 corrector reads: per-bag tree and final logits [Q,bags], the queries' quantile
+    features [Q,D] and their share of missing values [Q]."""
     n, cfg = st.n, st.cfg
     xq = _encode(x_all, st.iscat, st.ytr, n, st.cat)[n:][:, st.ok]
     m = next(iter(models.values())) if models and st.heads else None
-    out = []
+    out, kept = [], ([], [], [], [])
     for s in range(0, xq.shape[0], qch):
-        _, zq, qb = S7.quantile_feats(st.xtr, xq[s:s + qch], cfg.B, cfg.nan_bin)
+        u, zq, qb = S7.quantile_feats(st.xtr, xq[s:s + qch], cfg.B, cfg.nan_bin)
         hb = qb if cfg.B == 32 else (qb * 32 // cfg.B).clamp(0, 31)  # noqa: F841 (heads use z only for queries)
         acc = 0
         K = len(st.trees)
+        fts, lgs = [], []
         for b, tr in enumerate(st.trees):
             fq, Lq = tr.apply(qb)
-            lg = st.heads[b](m, zq[:, st.cs], fq, Lq.long()) if m is not None else fq
+            co = st.corrs[b] if getattr(st, "corrs", None) else None
+            lg = st.heads[b](m, zq[:, st.cs], fq, Lq.long(), co) if m is not None else fq
+            if co is not None:
+                lg = lg + co(zq, Lq)
             if getattr(st, "joints", None):
                 lg = lg + st.joints[b](Lq)
             acc = acc + lg / K
+            fts.append(fq); lgs.append(lg)
         out.append(acc)
+        if keep:
+            kept[0].append(torch.stack(fts, 1)); kept[1].append(torch.stack(lgs, 1)); kept[2].append(u)
+            kept[3].append(torch.isnan(xq[s:s + qch]).double().mean(1))
+    if keep:
+        return torch.cat(out), tuple(torch.cat(k) for k in kept)
     return torch.cat(out)
 
 
@@ -335,7 +354,7 @@ class StateOvr:
     cfg: object
     cat: str
     ok: torch.Tensor
-    xtr: torch.Tensor  # [C,n,D] encoded train rows (masked columns) -> quantile reference per class
+    xtr: torch.Tensor  # [C,n,D] encoded train rows (masked columns) -> quantile reference per class; [1,n,D] shared
     cs: list  # head columns per class
     trees: list  # [C][bags] Trees
     heads: list  # [C][bags] HeadCache ([] = trees only)
@@ -363,17 +382,18 @@ def fit_state_ovr(x_tr, iscat, Y, C, cfg, cat, models, cells=None, seed0=0):
     assert int(getattr(cfg, "hsel", 0)) == 0
     Y = np.asarray(Y, np.int64)
     n = len(Y)
-    X = T.ovr_X(x_tr, iscat, Y, C, n, cat)
+    X = T.ovr_X(x_tr, iscat, Y, C, n, cat, share=True)  # memfix: [1,n,D] when every class sees the same columns
+    blk = (lambda k: 0) if X.shape[0] == 1 else (lambda k: k)
     assert X.shape[1] == n
     ok = (~torch.isnan(X).all(1)).any(0)
     x0 = torch.nan_to_num(X, nan=1e30)
     ok &= (x0 != x0[:, :1]).any(1).any(0)
     X = X[:, :, ok]
     zs, bins = [], []
-    for k in range(C):
-        _, z, b = S7.quantile_feats(X[k], X[k], cfg.B, cfg.nan_bin)
+    for g in range(X.shape[0]):
+        _, z, b = S7.quantile_feats(X[g], X[g], cfg.B, cfg.nan_bin)
         zs.append(z); bins.append(b)
-    bins = torch.stack(bins)  # [C,n,D]
+    bins = torch.stack(bins)  # [C,n,D], or [1,n,D] shared
     hb = bins if cfg.B == 32 else (bins * 32 // cfg.B).clamp(0, 31)
     Yt = torch.from_numpy(Y).to(T.DEV)
     yk = torch.stack([(Yt == k).float() for k in range(C)])  # [C,n]
@@ -389,8 +409,9 @@ def fit_state_ovr(x_tr, iscat, Y, C, cfg, cat, models, cells=None, seed0=0):
     for s0 in range(0, len(groups), step):
         gs = groups[s0:s0 + step]
         kk = torch.tensor([k for k, _ in gs], device=T.DEV)
+        kb = torch.tensor([blk(k) for k, _ in gs], device=T.DEV)
         rec = {}
-        res = S7.fit_bag(bins, yk[kk], n, cfg, [seed0 + b for _, b in gs], bidx=kk, rec=rec)
+        res = S7.fit_bag(bins, yk[kk], n, cfg, [seed0 + b for _, b in gs], bidx=kb, rec=rec)
         if "col" in rec:  # S30 graph path hands the stacked rounds directly
             cvt = rec["col"], rec["thr"], rec["val"]
         else:
@@ -403,11 +424,11 @@ def fit_state_ovr(x_tr, iscat, Y, C, cfg, cat, models, cells=None, seed0=0):
             side[(k, b)] = (floo, lv)
     cs, heads = [], []
     for k in range(C):
-        cs.append(T.corr_top(zs[k], yk[k], n, T.CMAX) if zs[k].shape[1] > T.CMAX else slice(None))
+        cs.append(T.corr_top(zs[blk(k)], yk[k], n, T.CMAX) if zs[blk(k)].shape[1] > T.CMAX else slice(None))
     if models:
         (m,) = models.values()
         for k in range(C):
-            heads.append([HeadCache(m, zs[k][:, cs[k]], hb[k][:, cs[k]], yk[k], side[(k, b)][0],
+            heads.append([HeadCache(m, zs[blk(k)][:, cs[k]], hb[blk(k)][:, cs[k]], yk[k], side[(k, b)][0],
                                     side[(k, b)][1][:n].long(), seed=seed0 + b) for b in range(K)])
     return StateOvr(iscat, Y, n, C, cfg, cat, ok, X, cs, trees, heads)
 
@@ -416,14 +437,18 @@ def fit_state_ovr(x_tr, iscat, Y, C, cfg, cat, models, cells=None, seed0=0):
 def predict_state_ovr(st, x_all, models, qch=T.QCH):
     """x_all [n+Q,Craw]: the train rows (same as at fit) followed by the queries -> one-vs-rest query logits [Q,C]."""
     n, cfg, C = st.n, st.cfg, st.C
-    Xq = T.ovr_X(x_all, st.iscat, st.Y, C, n, st.cat)[:, n:][:, :, st.ok]
+    Xq = T.ovr_X(x_all, st.iscat, st.Y, C, n, st.cat, share=st.xtr.shape[0] == 1)[:, n:][:, :, st.ok]
+    blk = (lambda k: 0) if st.xtr.shape[0] == 1 else (lambda k: k)
     m = next(iter(models.values())) if models and st.heads else None
     K = len(st.trees[0])
     out = []
     for s in range(0, Xq.shape[1], qch):
-        cols = []
+        cols, qf = [], {}
         for k in range(C):
-            _, zq, qb = S7.quantile_feats(st.xtr[k], Xq[k, s:s + qch], cfg.B, cfg.nan_bin)
+            g = blk(k)
+            if g not in qf:
+                qf = {g: S7.quantile_feats(st.xtr[g], Xq[g, s:s + qch], cfg.B, cfg.nan_bin)}
+            _, zq, qb = qf[g]
             acc = 0
             for b in range(K):
                 fq, Lq = st.trees[k][b].apply(qb)

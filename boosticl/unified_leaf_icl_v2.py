@@ -10,14 +10,13 @@ Key architectural upgrade over S73 v1:
 from __future__ import annotations
 
 import math
-import sys
 from typing import Any
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .s5_model import HyperBoost, NB16, mlp  # noqa: E402
+from .s5_model import HyperBoost, NB16, mlp
 
 
 class FeatTok(nn.Module):
@@ -117,11 +116,9 @@ class FullNLeafCrossAttn(nn.Module):
         R, K, _ = kv_tok.shape
         q = self.q(self.lq(x)).view(R, self.h, 1, -1)
         k, v = self.kv(self.lk(kv_tok)).view(R, K, self.h, -1).transpose(1, 2).chunk(2, -1)
-        bias = self.edge_bias(edge.to(x.dtype)).permute(0, 2, 1)
-        s = (q * k).sum(-1) / math.sqrt(k.shape[-1]) + bias
-        s = s.masked_fill(~valid[:, None, :], -1e4)
-        a = s.float().softmax(-1).to(v.dtype) * valid.any(1)[:, None, None]
-        return self.o((a[..., None] * v).sum(2).reshape(R, -1))
+        bias = self.edge_bias(edge.to(x.dtype)).permute(0, 2, 1).to(q.dtype).masked_fill(~valid[:, None, :], -1e4)
+        a = F.scaled_dot_product_attention(q, k, v, attn_mask=bias[:, :, None, :])
+        return self.o(a.reshape(R, -1) * valid.any(1)[:, None])
 
 
 class UnifiedV2Layer(nn.Module):

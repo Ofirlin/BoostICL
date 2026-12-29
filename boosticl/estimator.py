@@ -34,6 +34,7 @@ GPU_HEAD_ROW_S = 2e-6  # head state on the GPU, per training row and class (TabA
 CPU_ROUND_S, CPU_CELL_S = 0.03, 1e-8  # binary: max(round, cell * n * d)
 CPU_OVR_ROUND_S, CPU_OVR_CELL_S = 0.02, 1e-7  # multiclass, per class-round: round + cell * n * d
 CPU_HEAD_ROW_S = 5e-5  # head state on the CPU, per training row and class
+FUSED_TIME = 2.7  # mode="fused": fit + predict time relative to the default (x2.0-x3.3 by size, shared RTX 6000 Ada)
 CONSOLIDATED_TIME = 3.5  # mode="consolidated": fit + predict time relative to the default (x1.7-x4.3 on an RTX 6000 Ada, median x3.2)
 SAFETY_GPU, SAFETY_CPU = 2.0, 2.0  # measured/estimate was 0.15-1.5 (GPU, 30 TabArena tables) and ~2x (CPU); a fit cannot stop midway
 
@@ -160,6 +161,9 @@ class BoostICLClassifier:
         0.4 (up to 40,000 fit rows). TabArena binary (30 tables, folds 0-2): AUC +0.0022 over the default, 24 of 30
         tables better; gain mostly at <= 5k rows. About 3.2x the fit + predict time (median, RTX 6000 Ada).
         Multiclass targets use the default path.
+        "fused" (opt-in, same restrictions, no rule on the table size): symmetric and asymmetric trees; the 0.4.1
+        head with the leaf correction on the mean of both tree margins (weight 0.35) and the UnifiedLeafICLv2
+        head run on the symmetric margin and on the mean margin (weight 0.65). About 2x to 3x the default time.
     checkpoint : path of the head's weights (default: the weights shipped with the package).
     device : "cuda", "cpu", ... (default: cuda when available).
     n_jobs : CPU threads during fit and predict (default: leave torch's setting).
@@ -226,6 +230,8 @@ class BoostICLClassifier:
         one = rounds * per_round + (head if self._uses_head(n) else 0.0)
         if self.mode == "consolidated" and n_classes == 2:
             one *= CONSOLIDATED_TIME
+        if self.mode == "fused" and n_classes == 2:
+            one *= FUSED_TIME
         return FIT_FIXED_S + one * (1.8 if holdout else 1.0)  # the holdout fit runs on 80% of the rows
 
     def fit(self, X, y, X_val=None, y_val=None, classes=None, time_limit=None):
@@ -243,12 +249,14 @@ class BoostICLClassifier:
         if not np.array_equal(self.classes_[np.clip(yi, 0, C - 1)], y):
             raise ValueError("y holds a label that is not in classes")
         self.device_ = str(self.device or ("cuda" if torch.cuda.is_available() else "cpu"))
-        if self.mode not in ("default", "consolidated"):
-            raise ValueError(f"mode must be 'default' or 'consolidated', not {self.mode!r}")
+        if self.mode not in ("default", "consolidated", "fused"):
+            raise ValueError(f"mode must be 'default', 'consolidated' or 'fused', not {self.mode!r}")
         consolidated = self.mode == "consolidated" and C == 2
-        if consolidated and (not self.device_.startswith("cuda") or int(self.n_bags) != 1 or not self.head):
-            raise ValueError('mode="consolidated" needs a CUDA device, n_bags=1 and head=True')
+        fused = self.mode == "fused" and C == 2
+        if (consolidated or fused) and (not self.device_.startswith("cuda") or int(self.n_bags) != 1 or not self.head):
+            raise ValueError(f'mode="{self.mode}" needs a CUDA device, n_bags=1 and head=True')
         self.consolidated_ = None
+        self.fused_ = None
         n = len(yi)
         if time_limit is not None:
             need = self.estimate_fit_seconds(n, X.shape[1], C, self.device_)
@@ -307,11 +315,19 @@ class BoostICLClassifier:
         _, cfg, cat = T.parse_cfg(spec)
         with _scope(self.device_, self.n_jobs):
             if C == 2:
+                self.state_ = None
                 yv = None
                 x_fit = self.x_train_
                 if val_es:
                     yv = (np.searchsorted(self.classes_, np.asarray(y_val)) == 1).astype(np.float32)
                     x_fit = np.concatenate([self.x_train_, self.encoder_.transform(_frame(X_val))])
+                if fused:
+                    from .fused import Fused, load_head2
+                    self.fused_ = Fused(self.network_, load_head2(self.device_), "M", "SM").fit(
+                        x_fit, self.encoder_.iscat_, yi, yv, cfg, cat, seed=seed)
+                    self.rounds_ = float(self.fused_.st.trees[0].tb)
+                    self.temperature_, self.joint_leaf_ = 1.0, False
+                    return self
                 self.state_ = S23.fit_state(x_fit, self.encoder_.iscat_, yi, cfg, cat, self._models(), yval=yv,
                                             seed0=seed, joint=self.joint_leaf_)
             else:
@@ -383,6 +399,8 @@ class BoostICLClassifier:
                               dtype=np.float64)
         x_all = np.concatenate([self.x_train_, self.encoder_.transform(_frame(X))])
         with _scope(self.device_, self.n_jobs):
+            if getattr(self, "fused_", None) is not None:
+                return self.fused_.predict(x_all).double().cpu().numpy()
             if self.state_.xtr.device.type != torch.device(self.device_).type:
                 self.state_.to(self.device_)  # e.g. unpickled from a CPU copy
             if len(self.classes_) == 2:
@@ -406,9 +424,9 @@ class BoostICLClassifier:
 
     def to(self, device: str):
         """Move the fitted model to ``device`` (the shared network is looked up for it, never moved)."""
-        if getattr(self, "consolidated_", None) is not None:
+        if getattr(self, "consolidated_", None) is not None or getattr(self, "fused_", None) is not None:
             if str(torch.device(device)) != str(torch.device(self.device_)):
-                raise NotImplementedError('a mode="consolidated" fit stays on the GPU it was fitted on')
+                raise NotImplementedError(f'a mode="{self.mode}" fit stays on the GPU it was fitted on')
             return self
         self.device_ = str(device)
         self.state_.to(self.device_)

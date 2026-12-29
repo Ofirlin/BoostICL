@@ -107,7 +107,7 @@ A CUDA GPU is the intended device; `device="cpu"` works and is much slower. Main
 | `temperature` | `1.0` | multiclass: a number = softmax of the one-vs-rest logits at that temperature; `None` = normalised one-vs-rest sigmoids; `"auto"` = 0.4.0 (fitted on validation rows); `"pretrained"` = predicted per table, see below |
 | `n_bags` | `1` | tree bags averaged (MVS applies to one bag only) |
 | `joint_leaf` | `False` | training-free leaf-pair Newton correction (binary); `"auto"` = 0.4.0 (on wherever the head is off) |
-| `mode` | `"default"` | `"consolidated"` = slower, more accurate binary model, see below |
+| `mode` | `"default"` | `"fused"` or `"consolidated"` = slower, more accurate binary models, see below |
 
 Pass validation rows when you have them (`fit(X, y, X_val=..., y_val=...)`): the binary rounds stop on them and all
 training rows are fitted. `rounds_` reports the rounds used; to refit on all rows, pass
@@ -129,6 +129,25 @@ tables, all listed in `docs/pretrain_pool.json`, and 8,021 synthetic ones):
 | `temperature="pretrained"` | 0.273 | 0.269 |
 
 If your pipeline already calibrates the probabilities, as TabArena 0.2 does, expect no gain.
+
+### Optional: fused binary model (no size rule)
+
+`BoostICLClassifier(mode="fused")` runs the same model at every table size. It fits two tree families on a binary
+target, the default oblivious trees and asymmetric depth-6 trees, and blends two pretrained in-context heads over them:
+the default head with a training-free leaf correction (weight 0.35) and `UnifiedLeafICLv2` (weight 0.65), which is run
+on the oblivious trees and on the mean of both families. It needs a CUDA GPU, one bag and the head; multiclass targets
+use the default path. It is on this branch only, not in a release, and the default model is unchanged.
+
+| | AUC vs default | tables better / worse |
+|---|---|---|
+| 11 other public tables, 1k to 100k rows, 3 seeds | +0.0025 [+0.0014, +0.0036] | 11 / 0 |
+| TabArena binary, 30 tables, folds 0 to 2 | +0.0020 [+0.0012, +0.0030] | 24 / 6 |
+
+Brackets are 95% bootstrap intervals over tables. The arrangement of trees and heads was chosen on a separate
+development pool of 18 tables, but the 0.65 weight was first chosen on TabArena, so the 11 other tables are the cleaner
+evidence. The gain is largest on small tables (+0.0078 at 1,000 rows, +0.0004 at 100,000). Accuracy is level with
+`mode="consolidated"`, which is better at 1,000 rows. Fit plus predict takes roughly 2 to 3 times as long as the
+default. This is preliminary: it was measured on an RTX 6000 Ada shared with other jobs.
 
 ### Optional: a slower, more accurate binary model
 
@@ -198,6 +217,7 @@ Tests: `tests/test_one_model.py` here, and in a TabArena checkout with the folde
 | `boosticl/s5_model.py` | the head |
 | `boosticl/s5_prior.py` | the second synthetic task generator used in pretraining (not in the wheel) |
 | `boosticl/weights/head_v2_kumo_kd.pt` | the shipped head (Kumo-Tabular-Small distilled) |
+| `boosticl/fused.py`, `asym_trees.py`, `leaf_correction.py` | `mode="fused"` (also uses `unified_leaf_icl_v2.py`) |
 | `boosticl/consolidated.py`, `s70_engines.py`, `s70_dual_icl.py`, `unified_leaf_icl_v2.py` | `mode="consolidated"` (extra tree families and heads) |
 | `boosticl/weights/dual_icl_v1.pt`, `unified_leaf_icl_v2_stage2.pt` | its two extra pretrained heads |
 | `tabarena_entry/` | TabArena model folder and registration helper |

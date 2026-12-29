@@ -258,10 +258,14 @@ PRE = None  # S32: optional hook on the encoded binary matrix (None = unchanged)
 
 
 @torch.no_grad()
-def ovr_X(x_np, iscat, Y, C, n, cat):
+def ovr_X(x_np, iscat, Y, C, n, cat, share=False):
     """[C, N, D] encoded rows of the C one-vs-rest problems: shared numeric / categorical blocks, target encoding of
-    Y == k from the first n rows (the train rows; Y[:n] is all that is read)."""
+    Y == k from the first n rows (the train rows; Y[:n] is all that is read).
+    share=True (memfix): when no column depends on the class (no categorical column, or cat == "code"), return the
+    one block [1, N, D] instead of C identical copies."""
     if cat == "code" or not iscat.any():
+        if share:
+            return torch.from_numpy(np.ascontiguousarray(apply_cat(x_np, iscat, None, n, cat))).to(DEV)[None]
         xs = [apply_cat(x_np, iscat, None, n, cat)] * C
     elif _GPU_CAT:  # S21b: TE [N, J, C] and the other categorical blocks built on the GPU (same values)
         cj = np.nonzero(iscat)[0]

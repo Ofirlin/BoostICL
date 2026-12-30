@@ -1,4 +1,4 @@
-"""mode="fused" (opt-in, binary, CUDA). python -m pytest tests/test_fused.py"""
+"""modes "single_tree", "fused", "hybrid" and "fused_hybrid" (opt-in, binary, CUDA). python -m pytest tests/test_fused.py"""
 import numpy as np
 import pytest
 import torch
@@ -26,12 +26,13 @@ def test_bad_mode_and_cpu_refused():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
-def test_binary_gpu():
+@pytest.mark.parametrize("mode", ["single_tree", "fused", "hybrid", "fused_hybrid"])
+def test_binary_gpu(mode):
     X, y = data(3_000, 8)
-    m = BoostICLClassifier(mode="fused", n_jobs=8).fit(X[:2_000], y[:2_000])
+    m = BoostICLClassifier(mode=mode, n_jobs=8).fit(X[:2_000], y[:2_000])
     p = m.predict_proba(X[2_000:])
     assert p.shape == (1_000, 2) and np.isfinite(p).all() and np.allclose(p.sum(1), 1)
-    assert m.fused_ is not None and m.rounds_ >= 1
+    assert (m.consolidated_ if mode == "hybrid" else m.fused_) is not None and m.rounds_ >= 1
     assert ((p[:, 1] > 0.5) == y[2_000:]).mean() > 0.8
 
 
@@ -45,7 +46,16 @@ def test_multiclass_uses_default_path():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
-def test_no_validation_rows():
+@pytest.mark.parametrize("mode", ["single_tree", "fused", "hybrid", "fused_hybrid"])
+def test_no_validation_rows(mode):
     X, y = data(1_500, 6)
-    m = BoostICLClassifier(mode="fused", early_stopping=False, n_jobs=8).fit(X[:1_000], y[:1_000])
+    m = BoostICLClassifier(mode=mode, early_stopping=False, n_jobs=8).fit(X[:1_000], y[:1_000])
     assert np.isfinite(m.predict_proba(X[1_000:])).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
+@pytest.mark.parametrize("mode", ["single_tree", "fused", "hybrid", "consolidated", "fused_hybrid"])
+def test_repeatable(mode):
+    X, y = data(4_000, 12, seed=1)
+    p = [BoostICLClassifier(mode=mode, n_jobs=8).fit(X[:3_000], y[:3_000]).predict_proba(X[3_000:]) for _ in range(4)]
+    assert all(np.array_equal(p[0], q) for q in p[1:])

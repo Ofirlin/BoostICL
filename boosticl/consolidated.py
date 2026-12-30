@@ -19,6 +19,7 @@ import torch
 import torch.nn.functional as F
 import numpy as np
 
+from .s70_engines import sum_by
 from . import estimator as E, s7_ta as T, s7_backbone as S7, s23_state as S23
 from .encoding import TableEncoder
 from .s5_model import HyperBoost, _hash_unif
@@ -95,7 +96,7 @@ class CompactMinorityKMeansOblique:
             d2 = sub_norm + cen.square().sum(1)[None, :] - 2.0 * (sub @ cen.T)
             a = d2.argmin(1)
             cnt = torch.bincount(a, minlength=Kc).clamp_min(1).float()[:, None]
-            nc = torch.zeros_like(cen).index_add_(0, a, sub) / cnt
+            nc = sum_by(cen, a, sub) / cnt
             cen = torch.where((torch.bincount(a, minlength=Kc) == 0)[:, None], cen, nc)
         self.cen_ = cen
 
@@ -523,6 +524,77 @@ class FastBoostICLS70:
                                                          seed=self.seed)
         return self
 
+    @torch.no_grad()
+    def fit_shared(self, z_tv, bins_tv, y_t, yv_t, n, cfg1, cfg3, shared):
+        """fit_encoded on preprocessing and first two tree families that another model already fitted:
+        shared = (oof1, leaves1, trees1, oof2, leaves2, trees2)."""
+        dev = self.device
+        self.n_, self.cfg1_ = n, cfg1
+        hb_tr, z_tr = bins_tv[:n], z_tv[:n]
+        with E._scope(dev, None):
+            pr = float(y_t.float().mean().clamp(1e-3, 1.0 - 1e-3))
+            f0 = float(math.log(pr / (1.0 - pr)))
+            p0_curv = max(1e-4, pr * (1.0 - pr))
+            # Imbalance-invariant minimum child hessian & split gamma!
+            min_h_t2 = max(0.02, 16.0 * p0_curv)
+            gamma_t2 = max(0.005, 0.35 * p0_curv)
+
+            # Build compact minority-balanced K-Means + Oblique bins once (<0.5 ms!)
+            self.km_obl_ = CompactMinorityKMeansOblique(n_clusters=16, n_oblique_top=6, n_iters=5, seed=70)
+            bins_geo_tv = self.km_obl_.fit_transform_bins(z_tv, y_t, n, B=cfg1.B)
+            bins_t3_tv = torch.cat([bins_tv[:, self.km_obl_.cs24_], bins_geo_tv], dim=1)
+
+            # 2. Run T1 (CUDA-graph Oblivious), T2 (CUDA-graph Asymmetric), and T3 (CUDA-graph KMeans-Oblique)
+            rec3 = {}
+            oof1, lv1_tv, self.tr1_, oof2, lv2_tv, self.tr2_ = shared
+            _, oof3, lv3_tv, tb3 = S7.fit(bins_t3_tv, y_t.float(), n, cfg3, seed=202, rec=rec3, yval=yv_t)
+
+            cvt3 = (rec3["col"], rec3["thr"], rec3["val"]) if "col" in rec3 else tuple(
+                torch.stack([r[i] for r in rec3["rounds"]]) for i in range(3)
+            )
+            self.tr3_ = S23.Trees(*cvt3, f0, tb3, rec3["t_done"], cfg3)
+
+            w1, w2, w3 = self.weights
+            oof_ens = w1 * oof1[:n] + w2 * oof2[:n] + w3 * oof3[:n]
+
+            Ltr1, Ltr2, Ltr3 = lv1_tv[:n].long(), lv2_tv[:n].long(), lv3_tv[:n].long()
+            Ltr_ens = torch.cat([Ltr1[:, :22], Ltr2[:, :21], Ltr3[:, :21]], dim=1)
+
+            C_cols = z_tr.shape[1]
+            self.cs_ = T.corr_top(z_tr, y_t.float(), n, T.CMAX) if C_cols > T.CMAX else slice(None)
+            z_cs = z_tr[:, self.cs_]
+            b_cs = hb_tr[:, self.cs_]
+
+            # Honest (K-Means x Multi-Tree Leaf) cross correction
+            self.kml_ = G.KMeansLeafCorrection(n_subspaces=8, n_clusters=32, kappa=4.0, seed=606).fit(
+                z_tr, Ltr_ens, oof_ens, y_t
+            )
+
+            # Build HeadCache(s)
+            self.net041_ = None
+            self.hc041_ = None
+            if self.head_mode in ("041_4loc128", "hybrid"):
+                self.net041_ = E.load_network(device=dev)
+                self.hc041_ = S23.HeadCache(self.net041_, z_cs, b_cs, y_t.float(), oof_ens, Ltr_ens, seed=404)
+                # Fast per-family leaf indexers for 32+32+32+32 = 128 4-Location tokens!
+                self.idx_h1_ = self._make_leaf_idx(Ltr1, 4, 8, seed=11)
+                self.idx_h2_ = self._make_leaf_idx(Ltr2, 4, 8, seed=22)
+                self.idx_h3_ = self._make_leaf_idx(Ltr3, 4, 8, seed=33)
+                self.km_ret_ = G.FastKMeansRetriever(z_cs, y_t, cand_per_cluster=64, seed=707)
+
+            self.dual_cache_ = None
+            if self.head_mode in ("dual_icl", "hybrid"):
+                assert self.dual_net is not None, "dual_net required for dual_icl/hybrid mode"
+                self.dual_cache_ = DualHeadCache(
+                    self.dual_net, z_cs, b_cs, y_t.float(), oof_ens,
+                    [Ltr1, Ltr2, Ltr3], Ltr_ens, seed=70
+                )
+            self.s74_cache_ = None
+            if self.s74_net is not None and not (self.s74_max_n and n > self.s74_max_n):
+                self.s74_cache_ = self.s74_net.fit_cache(z_tr, hb_tr.long(), y_t.float(), oof1[:n], Ltr1,
+                                                         seed=self.seed)
+        return self
+
     @staticmethod
     def _make_leaf_idx(Ltr: torch.Tensor, n_tr: int, per_tr: int, seed: int):
         n, Tn = Ltr.shape
@@ -600,3 +672,42 @@ class FastBoostICLS70:
                     lg = self.s74_weight * lg74.to(lg.dtype) + (1.0 - self.s74_weight) * lg
                 out_chunks.append(lg)
             return torch.cat(out_chunks).double().cpu().numpy()
+
+    @torch.no_grad()
+    def predict_shared(self, zq, qb, fq1, Lq1, fq2, Lq2):
+        w1, w2, w3 = self.weights
+        hb_q = qb
+        qb_geo = self.km_obl_.transform_query_bins(zq, B=self.cfg1_.B)
+        fq3, Lq3 = self.tr3_.apply(torch.cat([qb[:, self.km_obl_.cs24_], qb_geo], dim=1))
+
+        fq_ens = w1 * fq1 + w2 * fq2 + w3 * fq3
+        Lq_ens = torch.cat([Lq1[:, :22], Lq2[:, :21], Lq3[:, :21]], dim=1).long()
+        z_cs = zq[:, self.cs_]
+        b_cs = hb_q[:, self.cs_]
+
+        if self.head_mode == "041_4loc128":
+            c1 = self._sample_leaf_idx(Lq1, self.idx_h1_)
+            c2 = self._sample_leaf_idx(Lq2, self.idx_h2_)
+            c3 = self._sample_leaf_idx(Lq3, self.idx_h3_)
+            c4 = self.km_ret_.query(z_cs, k_out=32)
+            ctx128 = torch.cat([c1, c2, c3, c4], dim=1)  # [qc, 128]
+            lg = G.forward_head_custom_ctx(self.hc041_, self.net041_, z_cs, fq_ens, Lq_ens, ctx128)
+        elif self.head_mode == "dual_icl":
+            lg = self.dual_cache_(self.dual_net, z_cs, b_cs, fq_ens, [Lq1, Lq2, Lq3], Lq_ens)
+        elif self.head_mode == "hybrid":
+            c1 = self._sample_leaf_idx(Lq1, self.idx_h1_)
+            c2 = self._sample_leaf_idx(Lq2, self.idx_h2_)
+            c3 = self._sample_leaf_idx(Lq3, self.idx_h3_)
+            c4 = self.km_ret_.query(z_cs, k_out=32)
+            ctx128 = torch.cat([c1, c2, c3, c4], dim=1)
+            lg041 = G.forward_head_custom_ctx(self.hc041_, self.net041_, z_cs, fq_ens, Lq_ens, ctx128)
+            lg_dual = self.dual_cache_(self.dual_net, z_cs, b_cs, fq_ens, [Lq1, Lq2, Lq3], Lq_ens)
+            lg = 0.5 * lg041 + 0.5 * lg_dual
+        else:
+            lg = fq_ens
+
+        lg = lg + self.kml_.predict_delta(zq, Lq_ens)
+        if getattr(self, "s74_cache_", None) is not None:
+            lg74 = self.s74_net.predict_cache(self.s74_cache_, zq, hb_q.long(), fq1, Lq1.long(), seed=self.seed)
+            lg = self.s74_weight * lg74.to(lg.dtype) + (1.0 - self.s74_weight) * lg
+        return lg

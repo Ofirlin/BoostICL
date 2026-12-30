@@ -10,6 +10,7 @@ from __future__ import annotations
 import torch
 
 from .s5_model import _hash_unif
+from .s70_engines import sum_by
 
 
 def _corr_weights(z, y, floor=0.05):
@@ -40,7 +41,7 @@ def _kmeans(s, cen, steps):
     for _ in range(steps):
         a = _dist(s, cen).argmin(1)
         cnt = torch.bincount(a, minlength=K)
-        new = torch.zeros_like(cen).index_add_(0, a, s) / cnt.clamp_min(1).float()[:, None]
+        new = sum_by(cen, a, s) / cnt.clamp_min(1).float()[:, None]
         cen = torch.where((cnt == 0)[:, None], cen, new)
     return cen
 
@@ -126,8 +127,8 @@ class LeafCorrection(_Moves):
         keys = []
         for s in range(0, n, chunk):
             k = self._key(zw[s:s + chunk], Ltr[s:s + chunk])
-            G.index_add_(0, k.flatten(), r[s:s + chunk, None].expand_as(k).flatten())
-            H.index_add_(0, k.flatten(), h[s:s + chunk, None].expand_as(k).flatten())
+            G += sum_by(G, k.flatten(), r[s:s + chunk, None].expand_as(k).flatten())
+            H += sum_by(H, k.flatten(), h[s:s + chunk, None].expand_as(k).flatten())
             keys.append(k if n <= 4 * chunk else None)
         num = den = 0.0
         for j, s in enumerate(range(0, n, chunk)):

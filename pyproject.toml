@@ -32,10 +32,15 @@ include = [
   "boosticl/s70_engines.py",
   "boosticl/s70_dual_icl.py",
   "boosticl/unified_leaf_icl_v2.py",
+  "boosticl/unified_leaf_icl_v3.py",
+  "boosticl/fused.py",
+  "boosticl/asym_trees.py",
+  "boosticl/leaf_correction.py",
   "boosticl/weights/head_v2_kumo_kd.pt",
   "boosticl/weights/temperature_net.pt",
   "boosticl/weights/dual_icl_v1.pt",
   "boosticl/weights/unified_leaf_icl_v2_stage2.pt",
+  "boosticl/weights/unified_leaf_icl_v3_nca.pt",
 ]
 
 [tool.hatch.build.targets.sdist]

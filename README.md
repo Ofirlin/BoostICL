@@ -107,7 +107,7 @@ A CUDA GPU is the intended device; `device="cpu"` works and is much slower. Main
 | `temperature` | `1.0` | multiclass: a number = softmax of the one-vs-rest logits at that temperature; `None` = normalised one-vs-rest sigmoids; `"auto"` = 0.4.0 (fitted on validation rows); `"pretrained"` = predicted per table, see below |
 | `n_bags` | `1` | tree bags averaged (MVS applies to one bag only) |
 | `joint_leaf` | `False` | training-free leaf-pair Newton correction (binary); `"auto"` = 0.4.0 (on wherever the head is off) |
-| `mode` | `"default"` | `"fused"` or `"consolidated"` = slower, more accurate binary models, see below |
+| `mode` | `"default"` | `"single_tree"`, `"fused"`, `"hybrid"`, `"consolidated"` or `"fused_hybrid"` = slower, more accurate binary models, see below |
 
 Pass validation rows when you have them (`fit(X, y, X_val=..., y_val=...)`): the binary rounds stop on them and all
 training rows are fitted. `rounds_` reports the rounds used; to refit on all rows, pass
@@ -170,6 +170,41 @@ It costs about 3.2x the default's fit + predict time (median of 10 tables from 1
 Ada, range 1.7x to 4.3x; 0.3 to 1.1 s per table versus 0.07 to 0.64 s).
 The later run on 18 development tables quoted under `mode="fused"` gives 2.7x on average.
 
+### Optional: `hybrid` and `fused_hybrid`
+
+`mode="hybrid"` is `"consolidated"` without its `UnifiedLeafICLv2` head. `mode="fused_hybrid"` averages the logits of
+`"fused"` (weight 0.7) and `"hybrid"` (0.3) in one model that shares the preprocessing and two tree families, with no
+rule on the table size. Both have the same restrictions as `"fused"`.
+
+On the 11 other public tables `"fused_hybrid"` gains +0.0032 AUC over the default [+0.0020, +0.0045], 11 tables better
+and none worse, and +0.0007 [+0.0003, +0.0013] over `"fused"`. The 0.3 weight was chosen on the development pool, where
+the gain over `"fused"` was smaller (+0.0003). These 11 tables have been used to judge several earlier variants, so
+read the figure as slightly optimistic. On the 30 binary TabArena tables (folds 0 to 2) it gains +0.0022
+[+0.0014, +0.0032], 25 better and 5 worse, and +0.0002 [+0.0001, +0.0004] over `"fused"`; `"hybrid"` alone gains +0.0015
+[+0.0005, +0.0026] there, 22 better and 8 worse. Fit plus predict takes 3.5 times as long as the default (2.4 times
+for the fit alone) on an otherwise idle RTX 6000 Ada, over the 18 development tables with 20,000 rows predicted.
+
+Through the TabArena bagging (fold 0, 30 binary tables, 8 folds, all runs on one idle RTX 6000 Ada) the median ratio of
+total time to the default is:
+
+| mode | `single_tree` | `fused` | `hybrid` | `consolidated` | `fused_hybrid` |
+|---|---|---|---|---|---|
+| time | 1.4x | 2.4x | 2.4x | 2.8x | 3.4x |
+
+### Optional: `single_tree`, for small tables
+
+`mode="single_tree"` keeps the default's one tree family and blends the default head (weight 0.35) with a later
+pretrained head, `UnifiedLeafICLv3` (weight 0.65). It is the cheapest of the optional modes and has the same
+restrictions as `"fused"`. Use it for small tables only. There is no rule on the table size, so above about 40,000 rows
+it is worse than the default. On the 11 other public tables, 3 seeds:
+
+| training rows | 1,000 | 5,000 | 10,000 | 40,000 | 100,000 | mean |
+|---|---|---|---|---|---|---|
+| AUC vs default | +0.0068 | +0.0023 | +0.0003 | -0.0008 | -0.0016 | +0.0014 [+0.0007, +0.0022] |
+
+On the 30 binary TabArena tables it gains +0.0015, 23 better and 7 worse. Fit plus predict takes 1.6 times as long as
+the default with 20,000 rows predicted and 1.4 times with 10,000 (idle RTX 6000 Ada, 18 development tables).
+
 ## Changes in 0.4.1
 
 0.4.1 drops 0.4.0's size rules, so one configuration runs at every table size.
@@ -219,9 +254,10 @@ Tests: `tests/test_one_model.py` here, and in a TabArena checkout with the folde
 | `boosticl/s5_model.py` | the head |
 | `boosticl/s5_prior.py` | the second synthetic task generator used in pretraining (not in the wheel) |
 | `boosticl/weights/head_v2_kumo_kd.pt` | the shipped head (Kumo-Tabular-Small distilled) |
-| `boosticl/fused.py`, `asym_trees.py`, `leaf_correction.py` | `mode="fused"` (also uses `unified_leaf_icl_v2.py`) |
-| `boosticl/consolidated.py`, `s70_engines.py`, `s70_dual_icl.py`, `unified_leaf_icl_v2.py` | `mode="consolidated"` (extra tree families and heads) |
-| `boosticl/weights/dual_icl_v1.pt`, `unified_leaf_icl_v2_stage2.pt` | its two extra pretrained heads |
+| `boosticl/fused.py`, `asym_trees.py`, `leaf_correction.py` | `mode="fused"` and `"single_tree"` (also use `unified_leaf_icl_v2.py` and `unified_leaf_icl_v3.py`) |
+| `boosticl/consolidated.py`, `s70_engines.py`, `s70_dual_icl.py`, `unified_leaf_icl_v2.py` | `mode="consolidated"`, `"hybrid"`, `"fused_hybrid"` (extra tree families and heads) |
+| `boosticl/weights/dual_icl_v1.pt`, `unified_leaf_icl_v2_stage2.pt` | their extra pretrained heads |
+| `boosticl/weights/unified_leaf_icl_v3_nca.pt` | the extra pretrained head of `mode="single_tree"` |
 | `tabarena_entry/` | TabArena model folder and registration helper |
 | `docs/pretrain_pool.json` | manifest of the real-data pretraining pool |
 | `tests/` | NaN-transduction and one-configuration tests |

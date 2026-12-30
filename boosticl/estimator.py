@@ -35,6 +35,9 @@ CPU_ROUND_S, CPU_CELL_S = 0.03, 1e-8  # binary: max(round, cell * n * d)
 CPU_OVR_ROUND_S, CPU_OVR_CELL_S = 0.02, 1e-7  # multiclass, per class-round: round + cell * n * d
 CPU_HEAD_ROW_S = 5e-5  # head state on the CPU, per training row and class
 FUSED_TIME = 2.7  # mode="fused": fit + predict time relative to the default (x2.0-x3.3 by size, shared RTX 6000 Ada)
+MODES = ("default", "single_tree", "fused", "hybrid", "consolidated", "fused_hybrid")
+SINGLE_TREE_TIME = 2.0  # mode="single_tree": fit + predict time relative to the default (x1.3-x1.9 by size)
+FUSED_HYBRID_TIME = 4.0  # mode="fused_hybrid": x2.4 fit, x3.5 fit + predict (20k rows) over 18 tables, up to x4.5
 CONSOLIDATED_TIME = 3.5  # mode="consolidated": fit + predict time relative to the default (x1.7-x4.3 on an RTX 6000 Ada, median x3.2)
 SAFETY_GPU, SAFETY_CPU = 2.0, 2.0  # measured/estimate was 0.15-1.5 (GPU, 30 TabArena tables) and ~2x (CPU); a fit cannot stop midway
 
@@ -164,6 +167,12 @@ class BoostICLClassifier:
         "fused" (opt-in, same restrictions, no rule on the table size): symmetric and asymmetric trees; the 0.4.1
         head with the leaf correction on the mean of both tree margins (weight 0.35) and the UnifiedLeafICLv2
         head run on the symmetric margin and on the mean margin (weight 0.65). About 2x to 3x the default time.
+        "single_tree" (opt-in, same restrictions, no rule on the table size): the default trees and head (weight 0.35)
+        plus UnifiedLeafICLv3 on the same trees (weight 0.65). Meant for small tables: it gains up to about 5,000
+        rows, and loses to the default above about 40,000.
+        "hybrid" (opt-in, same restrictions): "consolidated" without the UnifiedLeafICLv2 head.
+        "fused_hybrid" (opt-in, same restrictions, no rule on the table size): 0.7 x "fused" + 0.3 x "hybrid" logits,
+        sharing the preprocessing and the first two tree families. About 3.5x the default time.
     checkpoint : path of the head's weights (default: the weights shipped with the package).
     device : "cuda", "cpu", ... (default: cuda when available).
     n_jobs : CPU threads during fit and predict (default: leave torch's setting).
@@ -228,10 +237,10 @@ class BoostICLClassifier:
             per_round = max(CPU_ROUND_S, CPU_CELL_S * n * d)
             head = CPU_HEAD_ROW_S * n
         one = rounds * per_round + (head if self._uses_head(n) else 0.0)
-        if self.mode == "consolidated" and n_classes == 2:
+        if self.mode in ("consolidated", "hybrid") and n_classes == 2:
             one *= CONSOLIDATED_TIME
-        if self.mode == "fused" and n_classes == 2:
-            one *= FUSED_TIME
+        if self.mode in ("single_tree", "fused", "fused_hybrid") and n_classes == 2:
+            one *= {"single_tree": SINGLE_TREE_TIME, "fused": FUSED_TIME, "fused_hybrid": FUSED_HYBRID_TIME}[self.mode]
         return FIT_FIXED_S + one * (1.8 if holdout else 1.0)  # the holdout fit runs on 80% of the rows
 
     def fit(self, X, y, X_val=None, y_val=None, classes=None, time_limit=None):
@@ -249,10 +258,10 @@ class BoostICLClassifier:
         if not np.array_equal(self.classes_[np.clip(yi, 0, C - 1)], y):
             raise ValueError("y holds a label that is not in classes")
         self.device_ = str(self.device or ("cuda" if torch.cuda.is_available() else "cpu"))
-        if self.mode not in ("default", "consolidated", "fused"):
-            raise ValueError(f"mode must be 'default', 'consolidated' or 'fused', not {self.mode!r}")
-        consolidated = self.mode == "consolidated" and C == 2
-        fused = self.mode == "fused" and C == 2
+        if self.mode not in MODES:
+            raise ValueError(f"mode must be one of {MODES}, not {self.mode!r}")
+        consolidated = self.mode in ("consolidated", "hybrid") and C == 2
+        fused = self.mode in ("single_tree", "fused", "fused_hybrid") and C == 2
         if (consolidated or fused) and (not self.device_.startswith("cuda") or int(self.n_bags) != 1 or not self.head):
             raise ValueError(f'mode="{self.mode}" needs a CUDA device, n_bags=1 and head=True')
         self.consolidated_ = None
@@ -323,7 +332,16 @@ class BoostICLClassifier:
                     x_fit = np.concatenate([self.x_train_, self.encoder_.transform(_frame(X_val))])
                 if fused:
                     from .fused import Fused, load_head2
-                    self.fused_ = Fused(self.network_, load_head2(self.device_), "M", "SM").fit(
+                    hyb = None
+                    if self.mode == "fused_hybrid":
+                        from .consolidated import FastBoostICLS70, load_dual
+                        hyb = FastBoostICLS70(head_mode="hybrid", dual_net=load_dual(self.device_), device=self.device_,
+                                              seed=seed)
+                    if self.mode == "single_tree":
+                        model = Fused(self.network_, load_head2(self.device_, 3), "S", "S", correct=False)
+                    else:
+                        model = Fused(self.network_, load_head2(self.device_), "M", "SM", hybrid=hyb)
+                    self.fused_ = model.fit(
                         x_fit, self.encoder_.iscat_, yi, yv, cfg, cat, seed=seed)
                     self.rounds_ = float(self.fused_.st.trees[0].tb)
                     self.temperature_, self.joint_leaf_ = 1.0, False
@@ -354,7 +372,8 @@ class BoostICLClassifier:
         self.joint_leaf_ = False
         self.temperature_ = 1.0
         model = FastBoostICLS70(head_mode="hybrid", dual_net=load_dual(self.device_), use_streams=False,
-                                device=self.device_, s74_net=load_s74(self.device_), s74_weight=0.4, s74_max_n=40000,
+                                device=self.device_, s74_weight=0.4, s74_max_n=40000,
+                                s74_net=load_s74(self.device_) if self.mode == "consolidated" else None,
                                 seed=seed)
         model.fit_encoded(self.x_train_, self.encoder_.iscat_, yi, xv_np=xv, yv_np=yv,
                           rounds_t1=self.planned_rounds(n, 2))

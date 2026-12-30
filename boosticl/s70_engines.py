@@ -15,6 +15,12 @@ DEPTH, NLEAF = 6, 64
 NNODES = (1 << DEPTH) - 1  # 63 internal nodes for depth-6 asymmetric tree
 
 
+def sum_by(like, index, src, scale=2.0 ** 24):
+    """zeros_like(like).index_add_(0, index, src) in fixed point: float sums on a GPU depend on the thread order."""
+    q = torch.zeros(like.shape, dtype=torch.int64, device=like.device)
+    return (q.index_add_(0, index, torch.round(src.double() * scale).to(torch.int64)).double() / scale).to(like.dtype)
+
+
 def _corr_weights(zt: torch.Tensor, y: torch.Tensor, floor: float = 0.05) -> torch.Tensor:
     """Supervised correlation weights w [D] from train normal scores zt [n, D] and labels y [n] ONLY."""
     zc = torch.nan_to_num(zt, nan=0.0)
@@ -358,7 +364,7 @@ class KMeansObliqueEncoder:
             d2 = sub_norm + cen.square().sum(1)[None, :] - 2.0 * (sub @ cen.T)
             assign = d2.argmin(1)
             cnt = torch.bincount(assign, minlength=Kc).clamp_min(1).float()[:, None]
-            new_cen = torch.zeros_like(cen).index_add_(0, assign, sub) / cnt
+            new_cen = sum_by(cen, assign, sub) / cnt
             empty = torch.bincount(assign, minlength=Kc) == 0
             cen = torch.where(empty[:, None], cen, new_cen)
         self.cen_ = cen  # [Kc, D]
@@ -435,7 +441,7 @@ class ClusterResidualBoost:
             d2s = sub.square().sum(1, keepdim=True) + cen.square().sum(1)[None, :] - 2.0 * (sub @ cen.T)
             a = d2s.argmin(1)
             cnt = torch.bincount(a, minlength=Mc).clamp_min(1).float()[:, None]
-            nc = torch.zeros_like(cen).index_add_(0, a, sub) / cnt
+            nc = sum_by(cen, a, sub) / cnt
             cen = torch.where((torch.bincount(a, minlength=Mc) == 0)[:, None], cen, nc)
         self.cen_ = cen
 
@@ -624,7 +630,7 @@ class KMeansLeafCorrection:
                 d2 = sp.square().sum(1, keepdim=True) + cen.square().sum(1)[None, :] - 2.0 * (sp @ cen.T)
                 a = d2.argmin(1)
                 cnt = torch.bincount(a, minlength=Kc).clamp_min(1).float()[:, None]
-                nc = torch.zeros_like(cen).index_add_(0, a, sp) / cnt
+                nc = sum_by(cen, a, sp) / cnt
                 cen = torch.where((torch.bincount(a, minlength=Kc) == 0)[:, None], cen, nc)
             d2_full = zp.square().sum(1, keepdim=True) + cen.square().sum(1)[None, :] - 2.0 * (zp @ cen.T)
             cl_tr[:, p_idx] = d2_full.argmin(1)
@@ -645,8 +651,8 @@ class KMeansLeafCorrection:
         G = torch.zeros(total_cells, device=dev, dtype=torch.float32)
         H = torch.zeros(total_cells, device=dev, dtype=torch.float32)
         flat_k = keys.reshape(-1)
-        G.index_add_(0, flat_k, r[:, None].expand_as(keys).reshape(-1))
-        H.index_add_(0, flat_k, h[:, None].expand_as(keys).reshape(-1))
+        G = sum_by(G, flat_k, r[:, None].expand_as(keys).reshape(-1))
+        H = sum_by(H, flat_k, h[:, None].expand_as(keys).reshape(-1))
 
         self.D_ = G / (self.kappa + H)
         dm = ((G[keys] - r[:, None]) / (self.kappa + H[keys] - h[:, None])).mean(1)
@@ -702,7 +708,7 @@ class FastKMeansRetriever:
             d2 = sub.square().sum(1, keepdim=True) + cen.square().sum(1)[None, :] - 2.0 * (sub @ cen.T)
             a = d2.argmin(1)
             cnt = torch.bincount(a, minlength=Kc).clamp_min(1).float()[:, None]
-            nc = torch.zeros_like(cen).index_add_(0, a, sub) / cnt
+            nc = sum_by(cen, a, sub) / cnt
             cen = torch.where((torch.bincount(a, minlength=Kc) == 0)[:, None], cen, nc)
         self.cen = cen
 

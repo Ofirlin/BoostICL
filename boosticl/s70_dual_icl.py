@@ -20,6 +20,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .s70_engines import sum_by
 from .s5_model import HyperBoost, NB16, _corr, _hash_unif, mlp
 
 
@@ -327,7 +328,7 @@ class DualBoostICL(nn.Module):
             d2s = sub.square().sum(1, keepdim=True) + cen.square().sum(1)[None, :] - 2.0 * (sub @ cen.T)
             a = d2s.argmin(1)
             cnt = torch.bincount(a, minlength=Kc).clamp_min(1).float()[:, None]
-            nc = torch.zeros_like(cen).index_add_(0, a, sub) / cnt
+            nc = sum_by(cen, a, sub) / cnt
             cen = torch.where((torch.bincount(a, minlength=Kc) == 0)[:, None], cen, nc)
 
         cl = (ztw.square().sum(1, keepdim=True) + cen.square().sum(1)[None, :] - 2.0 * (ztw @ cen.T)).argmin(1)

@@ -3,18 +3,23 @@
 margins   S = symmetric trees (0.4.1);  M = mean of S and asymmetric trees, leaves half from each
 head 1    0.4.1 head + LeafCorrection on margin `m1`;  head 2: UnifiedLeafICLv2 on margin `m2` ("S", "M" or "SM" = both, averaged)
 logit     w * head2 + (1 - w) * head1
+
+mode="single_tree" is the same class with S only, no LeafCorrection, and UnifiedLeafICLv3 as head 2.
 """
 from __future__ import annotations
 
 import torch
 
+from .estimator import BASE
 from . import s23_state as S23, s7_backbone as S7, s7_ta as T
 from .asym_trees import fit_asym_gpu
 from .leaf_correction import LeafCorrection
 
 
 class Fused:
-    def __init__(self, net1, net2, m1="M", m2="S", w=0.65, parts=False):
+    def __init__(self, net1, net2, m1="M", m2="S", w=0.65, parts=False, hybrid=None, v=0.3, correct=True):
+        self.correct = correct  # LeafCorrection next to head 1
+        self.hybrid, self.v = hybrid, v  # FastBoostICLS70 on the same preprocessing and trees, weight v
         self.net1, self.net2, self.m1, self.m2, self.w, self.parts = net1, net2, m1, m2, w, parts
 
     def fit(self, x_tv, iscat, y_np, yv_np, cfg, cat, seed=0):
@@ -45,11 +50,17 @@ class Fused:
                 min_child_h=max(0.02, 16 * pq), gamma=max(0.005, 0.35 * pq), split_rows=16384, keep_trees=64,
                 patience=16, check=4, mvs=True, yval=None if yv_np is None else torch.as_tensor(yv_np, device=z.device).float(), seed=seed + 101)
             side["M"] = self._mix(side["S"], (oof2[:n], lv2[:n].long()))
+        if self.hybrid is not None:
+            e = int(yv_np is not None)
+            _, cfg3, _ = T.parse_cfg(f"b={BASE},T:{min(self.hybrid.t3_rounds, cfg.T)},eta:.22,colfrac:.6,mvs:1,es:{e},keep_all:{e}")
+            yv = None if yv_np is None else torch.as_tensor(yv_np, device=z.device).float()
+            self.hybrid.fit_shared(bb["z"], bb["bins"], cap["y"][:n], yv, n, cfg, cfg3,
+                                   (side["S"][0], side["S"][1], st.trees[0], oof2[:n], lv2[:n], self.asym))
         self.h1 = {}
         for m in self._names(self.m1):
             oof, L = side[m]
             self.h1[m] = (S23.HeadCache(self.net1, z[:, st.cs], b[:, st.cs], y, oof, L, seed=seed),
-                          LeafCorrection(z, st.cs, L, oof, y))
+                          LeafCorrection(z, st.cs, L, oof, y) if self.correct else None)
         self.h2 = {m: self.net2.fit_cache(z, b, y, side[m][0], side[m][1], seed=seed) for m in self._names(self.m2)}
         return self
 
@@ -75,7 +86,9 @@ class Fused:
                 side["M"] = self._mix(side["S"], (f2, L2.long()))
             r = {}
             for m, (hc, co) in self.h1.items():
-                r["1" + m] = hc(self.net1, zq[:, st.cs], *side[m], co) + co(zq, side[m][1])
+                r["1" + m] = hc(self.net1, zq[:, st.cs], *side[m], co)
+                if co is not None:
+                    r["1" + m] = r["1" + m] + co(zq, side[m][1])
             for m, c in self.h2.items():
                 r["2" + m] = self.net2.predict_cache(c, zq, qb.long(), *side[m], seed=seed)
             if self.parts:
@@ -87,22 +100,30 @@ class Fused:
                 continue
             a = sum(r["1" + m] for m in self.h1) / len(self.h1)
             b = sum(r["2" + m] for m in self.h2) / len(self.h2)
-            out.append(self.w * b + (1 - self.w) * a)
+            r = self.w * b + (1 - self.w) * a
+            if self.hybrid is not None:
+                r = (1 - self.v) * r + self.v * self.hybrid.predict_shared(zq, qb, f, L, f2, L2).to(r.dtype)
+            out.append(r)
         return torch.cat(out, -1)
 
 
 _NET2 = {}
 
 
-def load_head2(device: str = "cuda"):
-    """UnifiedLeafICLv2 with the shipped weights (one shared, frozen instance per device)."""
+def load_head2(device: str = "cuda", version: int = 2):
+    """UnifiedLeafICLv2 (or v3) with the shipped weights (one shared, frozen instance per version and device)."""
     import os
-    from .unified_leaf_icl_v2 import UnifiedLeafICLv2
-    if device not in _NET2:
-        ck = torch.load(os.path.join(os.path.dirname(__file__), "weights", "unified_leaf_icl_v2_stage2.pt"),
-                        map_location="cpu", weights_only=True)
-        net = UnifiedLeafICLv2(**ck["cfg"]).eval().requires_grad_(False)
+    key = (version, device)
+    if key not in _NET2:
+        if version == 3:
+            from .unified_leaf_icl_v3 import UnifiedLeafICLv3 as Net
+            name = "unified_leaf_icl_v3_nca.pt"
+        else:
+            from .unified_leaf_icl_v2 import UnifiedLeafICLv2 as Net
+            name = "unified_leaf_icl_v2_stage2.pt"
+        ck = torch.load(os.path.join(os.path.dirname(__file__), "weights", name), map_location="cpu", weights_only=True)
+        net = Net(**ck["cfg"]).eval().requires_grad_(False)
         net.load_state_dict(ck["state"])
         net.gmax = 2048
-        _NET2[device] = net.to(device)
-    return _NET2[device]
+        _NET2[key] = net.to(device)
+    return _NET2[key]

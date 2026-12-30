@@ -146,8 +146,9 @@ use the default path. It is on this branch only, not in a release, and the defau
 Brackets are 95% bootstrap intervals over tables. The arrangement of trees and heads was chosen on a separate
 development pool of 18 tables, but the 0.65 weight was first chosen on TabArena, so the 11 other tables are the cleaner
 evidence. The gain is largest on small tables (+0.0078 at 1,000 rows, +0.0004 at 100,000). Accuracy is level with
-`mode="consolidated"`, which is better at 1,000 rows. Fit plus predict takes roughly 2 to 3 times as long as the
-default. This is preliminary: it was measured on an RTX 6000 Ada shared with other jobs.
+`mode="consolidated"`, which is better at 1,000 rows. Fit plus predict takes 2.4 times as long as the
+default on average (2.9 at 1,000 rows, 1.9 at 100,000; `"consolidated"`: 2.7), measured on an otherwise idle RTX 6000
+Ada over the 18 development tables, with 20,000 rows predicted.
 
 ### Optional: a slower, more accurate binary model
 
@@ -167,6 +168,7 @@ tables. The gain is largest on small tables (TabArena: +0.0034 under 5,000 rows,
 
 It costs about 3.2x the default's fit + predict time (median of 10 tables from 1,000 to 100,000 rows on an RTX 6000
 Ada, range 1.7x to 4.3x; 0.3 to 1.1 s per table versus 0.07 to 0.64 s).
+The later run on 18 development tables quoted under `mode="fused"` gives 2.7x on average.
 
 ## Changes in 0.4.1
 

@@ -34,10 +34,11 @@ GPU_HEAD_ROW_S = 2e-6  # head state on the GPU, per training row and class (TabA
 CPU_ROUND_S, CPU_CELL_S = 0.03, 1e-8  # binary: max(round, cell * n * d)
 CPU_OVR_ROUND_S, CPU_OVR_CELL_S = 0.02, 1e-7  # multiclass, per class-round: round + cell * n * d
 CPU_HEAD_ROW_S = 5e-5  # head state on the CPU, per training row and class
-FUSED_TIME = 2.7  # mode="fused": fit + predict time relative to the default (x2.0-x3.3 by size, shared RTX 6000 Ada)
+# Mode factors are relative to release 0.4.1, on which the constants above were fitted, and also cover BOOSTICL_KERNELS=0.
+FUSED_TIME = 2.2  # mode="fused": fit + predict x1.7 at 1k rows, x0.8 at 100k (x2.0, x1.5 without the kernels), idle RTX 6000 Ada
 MODES = ("default", "single_tree", "fused", "hybrid", "consolidated", "fused_hybrid")
 SINGLE_TREE_TIME = 2.0  # mode="single_tree": fit + predict time relative to the default (x1.3-x1.9 by size)
-FUSED_HYBRID_TIME = 4.0  # mode="fused_hybrid": x2.4 fit, x3.5 fit + predict (20k rows) over 18 tables, up to x4.5
+FUSED_HYBRID_TIME = 3.0  # mode="fused_hybrid": x2.5 at 1k rows, x1.15 at 100k (x2.7, x2.1 without the kernels)
 CONSOLIDATED_TIME = 3.5  # mode="consolidated": fit + predict time relative to the default (x1.7-x4.3 on an RTX 6000 Ada, median x3.2)
 SAFETY_GPU, SAFETY_CPU = 2.0, 2.0  # measured/estimate was 0.15-1.5 (GPU, 30 TabArena tables) and ~2x (CPU); a fit cannot stop midway
 
@@ -80,7 +81,8 @@ def _scope(device: str, n_jobs: int | None):
         cuda.matmul.allow_tf32 = True
         if n_jobs:
             torch.set_num_threads(int(n_jobs))
-        with torch.no_grad():
+        # graph capture and the compiled kernels use the current CUDA device, so make it the requested one
+        with torch.cuda.device(device) if str(device).startswith("cuda") else contextlib.nullcontext(), torch.no_grad():
             yield
     finally:
         T.DEV = before[0]
@@ -166,13 +168,14 @@ class BoostICLClassifier:
         Multiclass targets use the default path.
         "fused" (opt-in, same restrictions, no rule on the table size): symmetric and asymmetric trees; the 0.4.1
         head with the leaf correction on the mean of both tree margins (weight 0.35) and the UnifiedLeafICLv2
-        head run on the symmetric margin and on the mean margin (weight 0.65). About 2x to 3x the default time.
+        head on the symmetric margin (weight 0.65). The asymmetric trees stop at 128 rounds. About 2x the default time.
         "single_tree" (opt-in, same restrictions, no rule on the table size): the default trees and head (weight 0.35)
         plus UnifiedLeafICLv3 on the same trees (weight 0.65). Meant for small tables: it gains up to about 5,000
         rows, and loses to the default above about 40,000.
         "hybrid" (opt-in, same restrictions): "consolidated" without the UnifiedLeafICLv2 head.
         "fused_hybrid" (opt-in, same restrictions, no rule on the table size): 0.7 x "fused" + 0.3 x "hybrid" logits,
-        sharing the preprocessing and the first two tree families. About 3.5x the default time.
+        the latter without its copy of the 0.4.1 head, sharing the preprocessing and the first two tree families.
+        About 2.5x to 3x the default time.
     checkpoint : path of the head's weights (default: the weights shipped with the package).
     device : "cuda", "cpu", ... (default: cuda when available).
     n_jobs : CPU threads during fit and predict (default: leave torch's setting).
@@ -335,12 +338,12 @@ class BoostICLClassifier:
                     hyb = None
                     if self.mode == "fused_hybrid":
                         from .consolidated import FastBoostICLS70, load_dual
-                        hyb = FastBoostICLS70(head_mode="hybrid", dual_net=load_dual(self.device_), device=self.device_,
-                                              seed=seed)
+                        hyb = FastBoostICLS70(head_mode="dual_icl", dual_net=load_dual(self.device_), device=self.device_, seed=seed)
                     if self.mode == "single_tree":
                         model = Fused(self.network_, load_head2(self.device_, 3), "S", "S", correct=False)
                     else:
-                        model = Fused(self.network_, load_head2(self.device_), "M", "SM", hybrid=hyb)
+                        model = Fused(self.network_, load_head2(self.device_), "M", "S", hybrid=hyb,
+                                      asym_rounds=128)
                     self.fused_ = model.fit(
                         x_fit, self.encoder_.iscat_, yi, yv, cfg, cat, seed=seed)
                     self.rounds_ = float(self.fused_.st.trees[0].tb)

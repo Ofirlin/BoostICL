@@ -24,6 +24,7 @@ from . import estimator as E, s7_ta as T, s7_backbone as S7, s23_state as S23
 from .encoding import TableEncoder
 from .s5_model import HyperBoost, _hash_unif
 from . import s70_engines as G
+from .fast_ctx import first_layer_rows, local_block, local_blocks, pair_tokens
 from .s70_dual_icl import DualBoostICL, _corr_w
 
 
@@ -155,7 +156,7 @@ class DualHeadCache:
         p_oof = torch.sigmoid(self.oof)
         self.r_oof = self.y - p_oof
         self.h_oof = p_oof * (1.0 - p_oof)
-        self.Ltr_share = Ltr_share.long()
+        self.Lu8 = Ltr_share.to(torch.uint8)
         self.oof_ll = F.binary_cross_entropy_with_logits(self.oof, self.y).detach()
         self.oof_r_std = self.r_oof.std().clamp_min(1e-4).detach()
 
@@ -187,6 +188,8 @@ class DualHeadCache:
         self.e_sup, self.c_sup = HyperBoost.feature_tokens(m, z_tr, self.bins_tr, self.y, n, self.r_oof, self.h_oof, self.oof)
         if n <= 32768:
             self.hr_tr_all = m.corr_encode_rows(z_tr, self.oof, l_icl_tr, self.e_sup, self.c_sup)
+            self.ut_tr_all = first_layer_rows(m, self.u_tr_all, m.icl_loc_in)
+            self.tk_tr_all = first_layer_rows(m, m.rproj(self.hr_tr_all))
         else:
             self.hr_tr_all = None
 
@@ -281,21 +284,19 @@ class DualHeadCache:
             u_q = m.icl_encode_rows(zq, bins_q, self.e_icl, self.d_icl)
             hq_icl_2d = m.icl_q_global[1](m.icl_q_global[0](u_q[None], self.ind_prev), self.ind_last)[0]
 
+            ut_src = self.ut_tr_all if inv_map is None else first_layer_rows(m, u_tr_src, m.icl_loc_in)
             hq_loc_chunks = []
             for s in range(0, Q, 4096):
                 e = min(Q, s + 4096)
                 im_c = idx_met[s:e]
                 src_idx = im_c.reshape(-1) if inv_map is None else inv_map[im_c.reshape(-1)]
-                um_c = u_tr_src[src_idx].view(e - s, m.k_metric, m.D_icl)
+                um_c = ut_src[src_idx].view(e - s, m.k_metric, -1)
                 uq_c = hq_icl_2d[s:e]
                 sim_c = torch.exp(-d2_met[s:e] / self.tau).to(um_c.dtype)
                 dnorm_c = (d2_met[s:e] / self.tau).clamp_max(10.0).to(um_c.dtype)
                 ym_c = (self.y[im_c] * 2.0 - 1.0).to(um_c.dtype)
-                loc_kv = m.icl_loc_in(torch.cat([
-                    um_c, um_c - uq_c[:, None, :],
-                    torch.stack([ym_c, sim_c, dnorm_c], dim=-1)
-                ], dim=-1))
-                hq_loc_chunks.append(m.icl_q_local(uq_c[:, None, :], loc_kv).squeeze(1))
+                loc_kv = pair_tokens(m.icl_loc_in, um_c, uq_c, torch.stack([ym_c, sim_c, dnorm_c], dim=-1))
+                hq_loc_chunks.append(local_block(m.icl_q_local, uq_c, loc_kv))
             hq_icl_final = torch.cat(hq_loc_chunks, dim=0)
             l_icl = self.prior_logit + m.icl_head(hq_icl_final).squeeze(-1).float()
 
@@ -303,8 +304,8 @@ class DualHeadCache:
         out_g = m.ghead(hr_q).squeeze(-1)
         zqw = torch.nan_to_num(zq, nan=0.0).clamp(-5.0, 5.0) * self.w_met[None, :]
 
+        tk_src = self.tk_tr_all if inv_map is None else first_layer_rows(m, m.rproj(hr_tr_src))
         out_l_chunks, gate_chunks = [], []
-        dh = m.d_corr // 4
         for s in range(0, Q, 4096):
             e = min(Q, s + 4096)
             qc = e - s
@@ -317,11 +318,10 @@ class DualHeadCache:
             d2_leaf = (zl_w - zqw[s:e, None, :]).square().sum(-1)
             d2_both = torch.cat([d2_leaf, d2_met[s:e]], dim=1)
             sim_both = torch.exp(-d2_both / self.tau)
-            share_both = (self.Ltr_share[ctx_c] == Lq_share[s:e, None, :]).float().mean(-1)
+            share_both = (self.Lu8[ctx_c] == Lq_share[s:e, None, :].to(torch.uint8)).float().mean(-1)
             is_met = torch.cat([torch.zeros((qc, m.k_leaf), device=dev), torch.ones((qc, m.k_metric), device=dev)], dim=1)
 
             h_src = ctx_c.reshape(-1) if inv_map is None else inv_map[ctx_c.reshape(-1)]
-            hk = m.rproj(hr_tr_src[h_src]).view(qc, Kc, m.d_corr)
             qq_vec = m.rproj(hr_q[s:e])
 
             yc, rc, bc, hc_v = self.y[ctx_c], self.r_oof[ctx_c], self.oof[ctx_c], self.h_oof[ctx_c]
@@ -329,15 +329,9 @@ class DualHeadCache:
                 yc * 2.0 - 1.0, rc * 2.0, bc / 4.0, hc_v * 4.0,
                 share_both * 2.0 - 1.0, sim_both * 2.0 - 1.0, is_met * 2.0 - 1.0, rc * sim_both * 2.0,
             ], dim=-1)
-            kv = m.ctx_in(torch.cat([hk, hk - qq_vec[:, None, :], aux], dim=-1))
+            kv = pair_tokens(m.ctx_in, tk_src[h_src].view(qc, Kc, -1), qq_vec, aux)
 
-            q_cur = qq_vec
-            for blk in m.xattn:
-                qh = blk["q"](blk["lnq"](q_cur)).view(qc, 4, 1, dh)
-                k_, v_ = blk["kv"](blk["lnk"](kv)).view(qc, Kc, 2, 4, dh).permute(2, 0, 3, 1, 4)
-                att = F.scaled_dot_product_attention(qh, k_, v_).reshape(qc, m.d_corr)
-                q_cur = q_cur + blk["o"](att)
-                q_cur = q_cur + blk["ff"](blk["lnf"](q_cur))
+            q_cur = local_blocks(m, 4, qq_vec, kv)
             out_l_chunks.append(m.lhead(q_cur).squeeze(-1))
 
             fqs = fq[s:e].clamp(-15.0, 15.0)

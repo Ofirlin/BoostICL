@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import torch
 import torch.nn.functional as F
+from . import kernels
 from .s7_backbone import DEPTH, NLEAF
 
 NNODES = (1 << DEPTH) - 1  # 63 internal nodes for depth-6 asymmetric tree
@@ -152,7 +153,30 @@ def fit_asym_gpu(
     nv = yval.numel() if yval is not None else 0
     yf = y[:n].float()
 
+    kr = None
+    if (full or use_mvs) and K * NLEAF <= 1024 and dev.type == "cuda" and kernels.get() is not None:
+        kr = kernels.Round(binsT_u8, n, ns, feats, K, B, lam, SH, SL, False, eta / K, min_child_h, gamma)
+        slot_tab = torch.arange(T * K, device=dev).view(T, K)
+        yk = yf.contiguous()
+
+    def rnd_k():  # S88k: the round below in a few hand-written kernels
+        kr.grad(f, yk, not use_mvs)
+        if use_mvs:
+            si, wm = kr.pick(tpos, ar_n, seed + 11, S7.MVS_LAM, S7.MVS_FLOOR, S7.MVS_WMAX)
+            kr.sample(si, wm)
+        kr.trees(tpos, col_all, thr_all, None)
+        kr.leaves(tpos, f, floo, leavesT, slot_tab, val_all)
+        xl, tl = (f[n:n + nv], yval) if yval is not None else (floo, yf)
+        loss = torch.addcmul(F.softplus(xl), tl, xl, value=-1.0).mean()
+        better = chk_tab.index_select(0, tpos) & (loss < best_loss)
+        torch.where(better, loss, best_loss, out=best_loss)
+        torch.where(better, tpos + 1, best_t, out=best_t)
+        kr.keep_best(better, f, f_best, floo, floo_best)
+        tpos.add_(1)
+
     def rnd():
+        if kr is not None:
+            return rnd_k()
         fe = feats.index_select(0, tpos)[0]  # [K, nf]
         p = torch.sigmoid(f[:n])
         rhn = torch.stack([yf - p, torch.addcmul(p, p, p, value=-1.0)], -1)  # [n, 2]
@@ -236,17 +260,20 @@ def fit_asym_gpu(
         tpos.add_(1)
 
     if use_graph and dev.type == "cuda" and T > 1:
-        st = torch.cuda.Stream()
-        st.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(st):
-            rnd()
-        torch.cuda.current_stream().wait_stream(st)
-        t_done = 1
+        t_done = 0
+        if not S7._GRAPH_WARM:  # round 0 eager on a side stream, once per process
+            st = torch.cuda.Stream()
+            st.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(st):
+                rnd()
+            torch.cuda.current_stream().wait_stream(st)
+            S7._GRAPH_WARM, t_done = True, 1
+        r0 = t_done
         gr = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(gr):
+        with torch.cuda.graph(gr, stream=kernels.capture_stream()):
             rnd()
         known_bt = 0
-        for t in range(1, T):
+        for t in range(r0, T):
             gr.replay()
             t_done = t + 1
             if es and chk[t] and t_done < T and t_done - known_bt >= patience:

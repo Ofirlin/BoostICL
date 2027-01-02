@@ -18,6 +18,7 @@ from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
+from . import kernels
 
 DEPTH, NLEAF = 6, 64
 
@@ -410,7 +411,7 @@ def _fit_graph(binsT, bsub, y, ys, sidx, n, N, nf, feats, f, floo, keep, leaves,
     t_done = 1
     if T > 1:
         gr = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(gr):
+        with torch.cuda.graph(gr, stream=kernels.capture_stream()):
             rnd()
         for t in range(1, T):
             fe.copy_(feats[t])
@@ -500,8 +501,30 @@ def _fit_graph2(binsT, bsub, y, ys, sidx, n, N, nf, feats, f, floo, keep, nkeep,
         ncyc = cyc.numel()
     if mvs:
         ar_n = torch.arange(n, device=dev)
+    kr = None
+    if SH and cyc is None and hon is None and (full or mvs) and K * NLEAF <= 1024 and kernels.get() is not None:
+        kr = kernels.Round(binsT, n, ns, feats, K, B, lam, SH, SL, True, cfg.eta / K)
+        yk = y[:n].float().contiguous()
+
+    def rnd_k():  # S88k: the round below in a few hand-written kernels
+        kr.grad(f, yk, not mvs)
+        if mvs:
+            si, wm = kr.pick(tpos, ar_n, seed + 11, MVS_LAM, MVS_FLOOR, MVS_WMAX)
+            kr.sample(si, wm)
+        kr.trees(tpos, am_all if rec is not None else None, None, imp)
+        kr.leaves(tpos, f, floo, leavesT, slot_tab, val_all if rec is not None else None)
+        if es:
+            xl, tl = (f[n:n + nv], yval) if yval is not None else (floo, y)
+            loss = torch.addcmul(F.softplus(xl), tl, xl, value=-1.0).mean()
+            better = chk_tab.index_select(0, tpos) & (loss < best_loss)
+            torch.where(better, loss, best_loss, out=best_loss)
+            torch.where(better, tpos + 1, best_t, out=best_t)
+            kr.keep_best(better, f, f_best, floo, floo_best)
+        tpos.add_(1)
 
     def rnd():
+        if kr is not None:
+            return rnd_k()
         fe = feats.index_select(0, tpos)[0]  # [K,nf]
         if cyc is not None:  # S37: this round's slice of the permutation (in place: the graph reads sidx / bsub)
             sidx.copy_(cyc.index_select(0, torch.remainder(tpos * ns + ar_ns, ncyc)))
@@ -595,7 +618,7 @@ def _fit_graph2(binsT, bsub, y, ys, sidx, n, N, nf, feats, f, floo, keep, nkeep,
         # fits run one after another, so the dead previous graph's pool can back this capture: no cudaMalloc / cudaFree
         # of a fresh private pool per fit.
         gr = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(gr, pool=_GRAPH_KEEP.pool() if _GRAPH_KEEP is not None else None):
+        with torch.cuda.graph(gr, pool=_GRAPH_KEEP.pool() if _GRAPH_KEEP is not None else None, stream=kernels.capture_stream()):
             rnd()
         _GRAPH_KEEP = gr if GRAPH_POOL and cfg.K * N * nf <= GRAPH_POOL_ELEMS else None
         known_bt = 0
@@ -810,7 +833,7 @@ def fit_bag(bins, y, n, cfg: Cfg, seeds, graph=None, bidx=None, rec=None, yval=N
         step = None
         if T > 1:
             gr = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(gr):
+            with torch.cuda.graph(gr, stream=kernels.capture_stream()):
                 rnd()
             step = gr.replay
     else:
@@ -997,7 +1020,7 @@ def _fit_bag2(bins3, binsT, bsub, bidx, yG, sidx, n, N, D, nf, feats, f, floo, k
     t_run = r0
     if T > r0:
         gr = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(gr):
+        with torch.cuda.graph(gr, stream=kernels.capture_stream()):
             rnd()
         known = 0  # max over bags of the best round at the last sync: no bag-wide stop before known + patience
         for t in range(r0, T):

@@ -22,11 +22,13 @@ import torch
 if __package__:  # installed package (boosticl.s23_state)
     from . import s7_backbone as S7
     from . import s7_ta as T
+    from .fast_ctx import first_layer_rows, local_blocks, pair_tokens
     from .leaf_correction import LeafCorrection
     from .s5_model import _hash_unif
 else:  # flat research scripts
     import s7_backbone as S7
     import s7_ta as T
+    from fast_ctx import first_layer_rows, local_blocks, pair_tokens
     from leaf_correction import LeafCorrection
     from s5_model import _hash_unif
 
@@ -99,6 +101,9 @@ class HeadCache:
         self.g = m.col_gate(self.e) if m.fgate else None
         self.hr = torch.cat([m.row_embed(zt[s:s + chunk], oof[s:s + chunk], self.e, self.c, self.g)
                              for s in range(0, n, chunk)])  # [n,H]
+        self.tk = first_layer_rows(m, m.rproj(self.hr))  # [n,2d] the context tokens' part that does not see the query
+        self.Lu8 = Ltr.to(torch.uint8)
+        self.side = torch.stack([y * 2 - 1, self.r * 2, oof / 4, self.h * 4], -1)
         self.Ltr = Ltr  # [n,keep_trees] long
         Tn = Ltr.shape[1]
         dev = Ltr.device
@@ -132,20 +137,10 @@ class HeadCache:
         hq = m.row_embed(zq, fq, self.e, self.c, self.g)
         delta = torch.zeros(Q, device=zq.device)
         out_g = m.ghead(hq).squeeze(-1)
-        Kc = ctx.shape[1]
-        hk = m.rproj(self.hr[ctx.flatten()]).view(Q, Kc, m.d)
         q = m.rproj(hq)
-        share = (self.Ltr[ctx] == Lq[:, None, :]).float().mean(-1)
-        y, r, b, h = self.y, self.r, self.b, self.h
-        aux = torch.stack([y[ctx] * 2 - 1, r[ctx] * 2, b[ctx] / 4, h[ctx] * 4, share * 2 - 1], -1)
-        kv = m.ctx_in(torch.cat([hk, hk - q[:, None], aux], -1))
-        dh = m.d // m.heads
-        for blk in m.xattn:
-            qq = blk["q"](blk["lnq"](q)).view(-1, m.heads, 1, dh)
-            k_, v_ = blk["kv"](blk["lnk"](kv)).view(-1, Kc, 2, m.heads, dh).permute(2, 0, 3, 1, 4)
-            att = torch.nn.functional.scaled_dot_product_attention(qq, k_, v_).reshape(-1, m.d)
-            q = q + blk["o"](att)
-            q = q + blk["ff"](blk["lnf"](q))
+        share = (self.Lu8[ctx] == Lq[:, None, :].to(torch.uint8)).float().mean(-1)
+        aux = torch.cat([self.side[ctx], (share * 2 - 1)[..., None]], -1)
+        q = local_blocks(m, m.heads, q, pair_tokens(m.ctx_in, self.tk[ctx], q, aux))
         out_l = m.lhead(q).squeeze(-1)
         delta = delta + out_g
         delta = delta + out_l

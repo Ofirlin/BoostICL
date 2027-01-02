@@ -135,20 +135,19 @@ If your pipeline already calibrates the probabilities, as TabArena 0.2 does, exp
 `BoostICLClassifier(mode="fused")` runs the same model at every table size. It fits two tree families on a binary
 target, the default oblivious trees and asymmetric depth-6 trees, and blends two pretrained in-context heads over them:
 the default head with a training-free leaf correction (weight 0.35) and `UnifiedLeafICLv2` (weight 0.65), which is run
-on the oblivious trees and on the mean of both families. It needs a CUDA GPU, one bag and the head; multiclass targets
+on the oblivious trees. The asymmetric trees stop at 128 rounds. It needs a CUDA GPU, one bag and the head; multiclass targets
 use the default path. It is on this branch only, not in a release, and the default model is unchanged.
 
 | | AUC vs default | tables better / worse |
 |---|---|---|
-| 11 other public tables, 1k to 100k rows, 3 seeds | +0.0025 [+0.0014, +0.0036] | 11 / 0 |
-| TabArena binary, 30 tables, folds 0 to 2 | +0.0020 [+0.0012, +0.0030] | 24 / 6 |
+| 11 other public tables, 1k to 100k rows, 3 seeds | +0.0022 [+0.0013, +0.0032] | 11 / 0 |
+| TabArena binary, 30 tables, folds 0 to 2 | +0.0018 [+0.0010, +0.0027] | 24 / 6 |
 
 Brackets are 95% bootstrap intervals over tables. The arrangement of trees and heads was chosen on a separate
 development pool of 18 tables, but the 0.65 weight was first chosen on TabArena, so the 11 other tables are the cleaner
-evidence. The gain is largest on small tables (+0.0078 at 1,000 rows, +0.0004 at 100,000). Accuracy is level with
-`mode="consolidated"`, which is better at 1,000 rows. Fit plus predict takes 2.4 times as long as the
-default on average (2.9 at 1,000 rows, 1.9 at 100,000; `"consolidated"`: 2.7), measured on an otherwise idle RTX 6000
-Ada over the 18 development tables, with 20,000 rows predicted.
+evidence. The gain is largest on small tables (+0.0075 at 1,000 rows) and gone at 100,000 rows (-0.0002). Accuracy is
+close to `mode="consolidated"`, which is better at 1,000 rows. Times are under "Compiled GPU
+kernels" below.
 
 ### Optional: a slower, more accurate binary model
 
@@ -166,30 +165,21 @@ bag and the head; multiclass targets use the default path. It is on this branch 
 Brackets are 95% bootstrap intervals over tables. The blend weight was chosen on a separate development pool of 18
 tables. The gain is largest on small tables (TabArena: +0.0034 under 5,000 rows, +0.0008 above 40,000).
 
-It costs about 3.2x the default's fit + predict time (median of 10 tables from 1,000 to 100,000 rows on an RTX 6000
-Ada, range 1.7x to 4.3x; 0.3 to 1.1 s per table versus 0.07 to 0.64 s).
-The later run on 18 development tables quoted under `mode="fused"` gives 2.7x on average.
+Times are under "Compiled GPU kernels" below.
 
 ### Optional: `hybrid` and `fused_hybrid`
 
 `mode="hybrid"` is `"consolidated"` without its `UnifiedLeafICLv2` head. `mode="fused_hybrid"` averages the logits of
 `"fused"` (weight 0.7) and `"hybrid"` (0.3) in one model that shares the preprocessing and two tree families, with no
-rule on the table size. Both have the same restrictions as `"fused"`.
+rule on the table size. Its `"hybrid"` part leaves out the second copy of the default head. Both have the same
+restrictions as `"fused"`.
 
-On the 11 other public tables `"fused_hybrid"` gains +0.0032 AUC over the default [+0.0020, +0.0045], 11 tables better
-and none worse, and +0.0007 [+0.0003, +0.0013] over `"fused"`. The 0.3 weight was chosen on the development pool, where
-the gain over `"fused"` was smaller (+0.0003). These 11 tables have been used to judge several earlier variants, so
-read the figure as slightly optimistic. On the 30 binary TabArena tables (folds 0 to 2) it gains +0.0022
-[+0.0014, +0.0032], 25 better and 5 worse, and +0.0002 [+0.0001, +0.0004] over `"fused"`; `"hybrid"` alone gains +0.0015
-[+0.0005, +0.0026] there, 22 better and 8 worse. Fit plus predict takes 3.5 times as long as the default (2.4 times
-for the fit alone) on an otherwise idle RTX 6000 Ada, over the 18 development tables with 20,000 rows predicted.
-
-Through the TabArena bagging (fold 0, 30 binary tables, 8 folds, all runs on one idle RTX 6000 Ada) the median ratio of
-total time to the default is:
-
-| mode | `single_tree` | `fused` | `hybrid` | `consolidated` | `fused_hybrid` |
-|---|---|---|---|---|---|
-| time | 1.4x | 2.4x | 2.4x | 2.8x | 3.4x |
+On the 11 other public tables `"fused_hybrid"` gains +0.0031 AUC over the default [+0.0020, +0.0043], 11 tables better
+and none worse; at 100,000 rows it is level with the default (-0.0001). The 0.3 weight was chosen on the development
+pool. These 11 tables have been used to judge several earlier variants, so read the figure as slightly optimistic. On
+the 30 binary TabArena tables (folds 0 to 2) it gains +0.0022 [+0.0013, +0.0033], 25 better and 5 worse; `"hybrid"` alone
+gains +0.0015 [+0.0005, +0.0026] there, 22 better and 8 worse. Times are
+under "Compiled GPU kernels" below.
 
 ### Optional: `single_tree`, for small tables
 
@@ -202,8 +192,32 @@ it is worse than the default. On the 11 other public tables, 3 seeds:
 |---|---|---|---|---|---|---|
 | AUC vs default | +0.0068 | +0.0023 | +0.0003 | -0.0008 | -0.0016 | +0.0014 [+0.0007, +0.0022] |
 
-On the 30 binary TabArena tables it gains +0.0015, 23 better and 7 worse. Fit plus predict takes 1.6 times as long as
-the default with 20,000 rows predicted and 1.4 times with 10,000 (idle RTX 6000 Ada, 18 development tables).
+On the 30 binary TabArena tables it gains +0.0015, 23 better and 7 worse. Times are under "Compiled GPU
+kernels" below.
+
+### Compiled GPU kernels
+
+On a CUDA GPU the binary tree fits run in small CUDA kernels (`boosticl/kernels.py`) that PyTorch's bundled compiler
+builds on first use (2 to 3 seconds the first time on a machine, under 0.5 seconds per process afterwards). They give
+bit-identical models to the PyTorch code. Prediction, CPU fits and most of a multiclass fit don't use
+them. The kernels rely on private PyTorch functions; if those are missing, the PyTorch code runs instead.
+`BOOSTICL_KERNELS=0` turns them off.
+
+Fit plus predict time on an idle RTX 6000 Ada, best over two passes in opposite order. "This version" is the default
+mode with the kernels, which is itself faster than release 0.4.1. The TabArena columns are the median over 30 binary
+tables (fold 0, 8-fold bagging); the last two are averages over 18 development tables at 1,000 to 100,000 rows with
+20,000 rows predicted, where prediction is a large part of the time.
+
+| mode | TabArena, vs 0.4.1 | TabArena, vs this version's default | single fit, vs 0.4.1 | single fit, vs this version's default |
+|---|---|---|---|---|
+| default | 0.67x | 1x | 0.67x | 1x |
+| `single_tree` | 1.04x | 1.53x | 1.11x | 1.65x |
+| `fused` | 1.33x | 2.01x | 1.19x | 1.77x |
+| `hybrid` | 1.97x | 2.77x | 1.64x | 2.43x |
+| `fused_hybrid` | 2.03x | 2.97x | 1.70x | 2.53x |
+| `consolidated` | 2.27x | 3.28x | 1.90x | 2.83x |
+
+The kernels help most on large tables: the default takes 0.50x the time of 0.4.1 at 100,000 rows and 0.90x at 1,000.
 
 ## Changes in 0.4.1
 

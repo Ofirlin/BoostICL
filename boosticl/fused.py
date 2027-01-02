@@ -17,8 +17,9 @@ from .leaf_correction import LeafCorrection
 
 
 class Fused:
-    def __init__(self, net1, net2, m1="M", m2="S", w=0.65, parts=False, hybrid=None, v=0.3, correct=True):
+    def __init__(self, net1, net2, m1="M", m2="S", w=0.65, parts=False, hybrid=None, v=0.3, correct=True, asym_rounds=None, asym_eta=0.22):
         self.correct = correct  # LeafCorrection next to head 1
+        self.asym_rounds, self.asym_eta = asym_rounds, asym_eta  # cap on the asymmetric trees' rounds, their step
         self.hybrid, self.v = hybrid, v  # FastBoostICLS70 on the same preprocessing and trees, weight v
         self.net1, self.net2, self.m1, self.m2, self.w, self.parts = net1, net2, m1, m2, w, parts
 
@@ -46,7 +47,7 @@ class Fused:
             p = float(y.mean().clamp(1e-3, 1 - 1e-3))
             pq = p * (1 - p)
             _, oof2, lv2, _, self.asym = fit_asym_gpu(
-                bb["bins"], y, n, T=cfg.T, K=4, eta=0.22, B=cfg.B, colfrac=0.40, lam=1.5,
+                bb["bins"], y, n, T=min(cfg.T, self.asym_rounds or cfg.T), K=4, eta=self.asym_eta, B=cfg.B, colfrac=0.40, lam=1.5,
                 min_child_h=max(0.02, 16 * pq), gamma=max(0.005, 0.35 * pq), split_rows=16384, keep_trees=64,
                 patience=16, check=4, mvs=True, yval=None if yv_np is None else torch.as_tensor(yv_np, device=z.device).float(), seed=seed + 101)
             side["M"] = self._mix(side["S"], (oof2[:n], lv2[:n].long()))

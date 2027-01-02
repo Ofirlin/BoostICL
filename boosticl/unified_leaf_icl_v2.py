@@ -16,7 +16,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .fast_ctx import attend, fold, plain_norm
 from .s5_model import HyperBoost, NB16, mlp
+
+
+MATE_DTYPE = torch.float32
 
 
 class FeatTok(nn.Module):
@@ -59,6 +63,15 @@ class Attn(nn.Module):
         )
         out = F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(B, n, d)
         return self.o(out)
+
+    def keys(self, c: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.kv(self.lk(c)).view(c.shape[0], c.shape[1], self.h, -1).transpose(1, 2).chunk(2, -1)
+
+    def read(self, x: torch.Tensor, kv: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+        """forward(x, c) with keys(c) already computed."""
+        B, n, d = x.shape
+        q = self.q(self.lq(x)).view(B, n, self.h, -1).transpose(1, 2)
+        return self.o(F.scaled_dot_product_attention(q, *kv).transpose(1, 2).reshape(B, n, d))
 
 
 class FF(nn.Module):
@@ -120,6 +133,13 @@ class FullNLeafCrossAttn(nn.Module):
         a = F.scaled_dot_product_attention(q, k, v, attn_mask=bias[:, :, None, :])
         return self.o(a.reshape(R, -1) * valid.any(1)[:, None])
 
+    def fast(self, x, x0, edge, valid, some):
+        """Same as forward; x0 = plain_norm(kv_tok), some = valid.any(1)[:, None]."""
+        bias = self.edge_bias(edge).float().masked_fill(~valid[..., None], -1e4)  # [R, K, h]
+        with torch.amp.autocast("cuda", enabled=False):
+            a = attend(self.q(self.lq(x.float())).view(len(x), self.h, -1), x0, fold(self, self.lk, self.kv, self.h, True), bias)
+        return self.o(a * some)
+
 
 class UnifiedV2Layer(nn.Module):
     def __init__(self, D: int, heads: int):
@@ -138,6 +158,11 @@ class UnifiedV2Layer(nn.Module):
     ) -> torch.Tensor:
         x = x + self.g(x[None], ctx_g[None])[0]
         x = x + self.l(x, leaf_kv, leaf_edge, leaf_valid)
+        return x + self.f(x)
+
+    def fast(self, x, g_kv, x0, edge, valid, some):
+        x = x + self.g.read(x[None], g_kv)[0]
+        x = x + self.l.fast(x, x0, edge, valid, some)
         return x + self.f(x)
 
 
@@ -183,6 +208,16 @@ def sample_stratified(y_fit: torch.Tensor, gmax: int, seed: int | None = None) -
 
 
 @torch.no_grad()
+def leaf_index(Lc: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Training rows sorted by leaf for every tree: order [T, n], counts and starts [64, T], leaves as uint8 [n, T]."""
+    order = Lc.argsort(dim=0, stable=True)
+    cnt = torch.zeros(64, Lc.shape[1], device=Lc.device, dtype=torch.long).scatter_add_(
+        0, Lc.clamp(0, 63), torch.ones_like(order)
+    )
+    return order.T.to(torch.int32).contiguous(), cnt, cnt.cumsum(0) - cnt, Lc.to(torch.uint8)
+
+
+@torch.no_grad()
 def leaf_neighbors_full(
     Lr: torch.Tensor,
     Lc: torch.Tensor,
@@ -192,18 +227,16 @@ def leaf_neighbors_full(
     self_ids: torch.Tensor | None = None,
     gen: torch.Generator | None = None,
     chunk: int = 16384,
+    index: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fast GPU top-K shared-leaf neighbors across ALL n training rows Lc [n, T_keep]."""
     n, dev = Lc.shape[0], Lc.device
     nt = min(trees, Lc.shape[1])
     ts = torch.randperm(Lc.shape[1], device=dev, generator=gen)[:nt]
-    order = Lc[:, ts].argsort(0)
-    cnt = torch.zeros(64, nt, device=dev, dtype=torch.long).scatter_add_(
-        0, Lc[:, ts].clamp(0, 63), torch.ones_like(order)
-    )
-    st = cnt.cumsum(0) - cnt
+    if index is None:
+        index = leaf_index(Lc)
+    order, cnt, st, Lcu8 = index[0][ts], index[1][:, ts], index[2][:, ts], index[3]
     I, S = [], []
-    Lcu8 = Lc.to(torch.uint8)
     for a in range(0, Lr.shape[0], chunk):
         lr = Lr[a:a + chunk]
         R = lr.shape[0]
@@ -212,7 +245,7 @@ def leaf_neighbors_full(
         c = cnt.gather(0, q)
         s = st.gather(0, q)
         pos = (s[..., None] + (u * c[..., None]).long()).clamp_max(n - 1)
-        cand = order.T[torch.arange(nt, device=dev)[None, :, None], pos].reshape(R, -1)
+        cand = order[torch.arange(nt, device=dev)[None, :, None], pos].reshape(R, -1).long()
         bad = (c == 0)[..., None].expand(-1, -1, per).reshape(R, -1)
         sh = (lr[:, None].to(torch.uint8) == Lcu8[cand]).float().mean(-1)
         sh = sh.masked_fill(bad, -1.0)
@@ -301,6 +334,12 @@ class UnifiedLeafICLv2(nn.Module):
         bc = b.clamp(-12.0, 12.0)
         return self.base_in(torch.stack([bc / 4.0, (bc / 4.0) ** 2, torch.sigmoid(bc)], dim=-1))
 
+    def mate_rows(self, z: torch.Tensor, e: torch.Tensor, bias: bool = True) -> torch.Tensor:
+        with torch.amp.autocast("cuda", enabled=False):
+            p = self.mate_feat_proj
+            x = z.float().clamp(-5.0, 5.0) @ (e.float() @ p.weight.float().T) / math.sqrt(max(1, z.shape[1]))
+            return x + p.bias.float() if bias else x
+
     def _encode_leaf_mates(
         self,
         z_r: torch.Tensor,       # [R, C]
@@ -312,6 +351,7 @@ class UnifiedLeafICLv2(nn.Module):
         e: torch.Tensor,         # [C, d]
         I_leaf: torch.Tensor,    # [R, K]
         S_leaf: torch.Tensor,    # [R, K]
+        mate_tr: torch.Tensor | None = None,  # [n, D] mate_rows(z_all_n, e)
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Encodes K full-n leaf mates in O(R * K * C) without running CellBlock on all n rows!"""
         C = float(max(1, z_r.shape[1]))
@@ -323,9 +363,10 @@ class UnifiedLeafICLv2(nn.Module):
         sh = S_leaf.clamp_min(0.0)
         valid = S_leaf >= 0.0
 
-        # Fast feature-token contraction: (diff @ e) / sqrt(C) -> [R, K, d] -> proj to D
-        f_tok = torch.matmul(diff.to(e.dtype), e) / math.sqrt(C)
-        f_emb = self.mate_feat_proj(f_tok)
+        # mate_feat_proj((diff @ e) / sqrt(C)) is linear: training part from fit, minus the row's own part
+        if mate_tr is None:
+            mate_tr = self.mate_rows(z_all_n, e)
+        f_emb = mate_tr[I_leaf] - self.mate_rows(zr, e, bias=False)[:, None, :]
 
         ym = y_all_n[I_leaf]
         om = oof_n[I_leaf].clamp(-10.0, 10.0)
@@ -400,9 +441,11 @@ class UnifiedLeafICLv2(nn.Module):
             raw_g = self.row_proj(x_g.reshape(ng, -1))
 
             # Full-n leaf mates for G!
-            Il_g, Sl_g = leaf_neighbors_full(Lg, L_fit.long(), K=self.k_leaf, self_ids=G_sub, gen=gen)
+            index = leaf_index(L_fit.long())
+            mate_tr = self.mate_rows(zf_s, e)
+            Il_g, Sl_g = leaf_neighbors_full(Lg, L_fit.long(), K=self.k_leaf, self_ids=G_sub, gen=gen, index=index)
             kv_g, edge_g, val_g = self._encode_leaf_mates(
-                zg, zf_s, yf, oof_f, r_oof_all, h_oof_all, e, Il_g, Sl_g
+                zg, zf_s, yf, oof_f, r_oof_all, h_oof_all, e, Il_g, Sl_g, mate_tr
             )
 
             h_state = (
@@ -413,9 +456,10 @@ class UnifiedLeafICLv2(nn.Module):
                 + ds_vec[None]
             )
             ctx_layers = []
+            x0, some = plain_norm(kv_g).to(MATE_DTYPE), val_g.any(1)[:, None]
             for layer in self.layers:
-                ctx_layers.append(h_state)
-                h_state = layer(h_state, h_state, kv_g, edge_g, val_g)
+                ctx_layers.append(layer.g.keys(h_state[None]))  # all that a query needs from the context rows
+                h_state = layer.fast(h_state, ctx_layers[-1], x0, edge_g, val_g, some)
 
         return dict(
             sel=sel,
@@ -425,6 +469,8 @@ class UnifiedLeafICLv2(nn.Module):
             r_oof_all=r_oof_all,
             h_oof_all=h_oof_all,
             L_fit=L_fit.long(),
+            index=index,
+            mate_tr=mate_tr,
             e=e,
             ds_vec=ds_vec,
             I_list=I_list,
@@ -463,15 +509,16 @@ class UnifiedLeafICLv2(nn.Module):
                     xq = cell(xq, I_list[li], last=(li == len(self.cells) - 1))
                 raw_q = self.row_proj(xq.reshape(len(xq), -1))
 
-                Il_q, Sl_q = leaf_neighbors_full(Lc, cache["L_fit"], K=self.k_leaf, self_ids=None, gen=gen)
+                Il_q, Sl_q = leaf_neighbors_full(Lc, cache["L_fit"], K=self.k_leaf, self_ids=None, gen=gen, index=cache["index"])
                 kv_q, edge_q, val_q = self._encode_leaf_mates(
                     zc, cache["zf_s"], cache["yf"], cache["oof_f"],
-                    cache["r_oof_all"], cache["h_oof_all"], e, Il_q, Sl_q
+                    cache["r_oof_all"], cache["h_oof_all"], e, Il_q, Sl_q, cache["mate_tr"]
                 )
 
                 h_q = raw_q + self._encode_base(fc) + ds_vec[None]
+                x0, some = plain_norm(kv_q).to(MATE_DTYPE), val_q.any(1)[:, None]
                 for li, layer in enumerate(self.layers):
-                    h_q = layer(h_q, ctx_layers[li], kv_q, edge_q, val_q)
+                    h_q = layer.fast(h_q, ctx_layers[li], x0, edge_q, val_q, some)
                 outs.append(fc + self.out(h_q).squeeze(-1).float())
         return torch.cat(outs, dim=0)
 

@@ -9,7 +9,11 @@ from __future__ import annotations
 
 import math
 import torch
+
+from . import kernels
 import torch.nn.functional as F
+
+from .fast_ctx import local_blocks, pair_tokens
 
 DEPTH, NLEAF = 6, 64
 NNODES = (1 << DEPTH) - 1  # 63 internal nodes for depth-6 asymmetric tree
@@ -264,17 +268,20 @@ def fit_asym_gpu(
         tpos.add_(1)
 
     if use_graph and dev.type == "cuda" and T > 1:
-        st = torch.cuda.Stream()
-        st.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(st):
-            rnd()
-        torch.cuda.current_stream().wait_stream(st)
-        t_done = 1
+        t_done = 0
+        if not S7._GRAPH_WARM:  # round 0 eager on a side stream, once per process
+            st = torch.cuda.Stream()
+            st.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(st):
+                rnd()
+            torch.cuda.current_stream().wait_stream(st)
+            S7._GRAPH_WARM, t_done = True, 1
+        r0 = t_done
         gr = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(gr):
+        with torch.cuda.graph(gr, stream=kernels.capture_stream()):
             rnd()
         known_bt = 0
-        for t in range(1, T):
+        for t in range(r0, T):
             gr.replay()
             t_done = t + 1
             if es and chk[t] and t_done < T and t_done - known_bt >= patience:
@@ -767,21 +774,11 @@ class FastKMeansRetriever:
 def forward_head_custom_ctx(hc, m, zq: torch.Tensor, fq: torch.Tensor,
                             Lq_share: torch.Tensor, ctx_idx: torch.Tensor) -> torch.Tensor:
     """Runs the frozen BoostICL 0.4.1 HyperBoost head `m` using ANY custom multi-location context `ctx_idx` [Q, Kc]!"""
-    Q, Kc = ctx_idx.shape
     hq = m.row_embed(zq, fq, hc.e, hc.c, hc.g)
     out_g = m.ghead(hq).squeeze(-1)
-    hk = m.rproj(hc.hr[ctx_idx.reshape(-1)]).view(Q, Kc, m.d)
     q = m.rproj(hq)
-    share = (hc.Ltr[ctx_idx] == Lq_share[:, None, :]).float().mean(-1)
-    y, r, b, h = hc.y, hc.r, hc.b, hc.h
-    aux = torch.stack([y[ctx_idx] * 2 - 1, r[ctx_idx] * 2, b[ctx_idx] / 4, h[ctx_idx] * 4, share * 2 - 1], -1)
-    kv = m.ctx_in(torch.cat([hk, hk - q[:, None], aux], -1))
-    dh = m.d // m.heads
-    for blk in m.xattn:
-        qq = blk["q"](blk["lnq"](q)).view(-1, m.heads, 1, dh)
-        k_, v_ = blk["kv"](blk["lnk"](kv)).view(-1, Kc, 2, m.heads, dh).permute(2, 0, 3, 1, 4)
-        att = F.scaled_dot_product_attention(qq, k_, v_).reshape(-1, m.d)
-        q = q + blk["o"](att)
-        q = q + blk["ff"](blk["lnf"](q))
+    share = (hc.Lu8[ctx_idx] == Lq_share[:, None, :].to(torch.uint8)).float().mean(-1)
+    aux = torch.cat([hc.side[ctx_idx], (share * 2 - 1)[..., None]], -1)
+    q = local_blocks(m, m.heads, q, pair_tokens(m.ctx_in, hc.tk[ctx_idx], q, aux))
     out_l = m.lhead(q).squeeze(-1)
     return fq + m.gate * (out_g + out_l)
